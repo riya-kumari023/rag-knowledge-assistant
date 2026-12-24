@@ -1,0 +1,71 @@
+{
+  "dataset": "scifact",
+  "split": "test",
+  "queries": 300,
+  "index": {
+    "dense_model": "BAAI/bge-small-en-v1.5",
+    "dim": 384,
+    "collection": "beir-scifact",
+    "chunks": 6430,
+    "documents": 5183,
+    "build_seconds": 325.4,
+    "built_at": "2026-12-23T11:41:05+00:00",
+    "dataset": "scifact",
+    "chunk_words": 250,
+    "overlap_words": 50
+  },
+  "config": {
+    "rerank_model": "Xenova/ms-marco-MiniLM-L-6-v2",
+    "candidates_per_leg": 100,
+    "rerank_depth": 30,
+    "rrf_k": 60
+  },
+  "machine": {
+    "cpu": "x86_64",
+    "cpu_count": 12,
+    "python": "3.14.4"
+  },
+  "created": "2026-12-23T11:48:22+00:00",
+  "results": [
+    {
+      "run": "bm25",
+      "ndcg@10": 0.6837,
+      "recall@10": 0.8112,
+      "mrr@10": 0.6487,
+      "recall@100": 0.9127,
+      "latency_ms_p50": 1.1,
+      "latency_ms_p95": 2.3,
+      "queries": 300
+    },
+    {
+      "run": "dense",
+      "ndcg@10": 0.7247,
+      "recall@10": 0.8436,
+      "mrr@10": 0.6912,
+      "recall@100": 0.9517,
+      "latency_ms_p50": 42.0,
+      "latency_ms_p95": 76.9,
+      "queries": 300
+    },
+    {
+      "run": "hybrid",
+      "ndcg@10": 0.734,
+      "recall@10": 0.8554,
+      "mrr@10": 0.7008,
+      "recall@100": 0.965,
+      "latency_ms_p50": 45.8,
+      "latency_ms_p95": 90.3,
+      "queries": 300
+    },
+    {
+      "run": "hybrid+rerank",
+      "ndcg@10": 0.7021,
+      "recall@10": 0.8318,
+      "mrr@10": 0.6694,
+      "recall@100": 0.965,
+      "latency_ms_p50": 1250.2,
+      "latency_ms_p95": 1477.8,
+      "queries": 300
+    }
+  ]
+}
