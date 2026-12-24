@@ -1,4 +1,5 @@
-"""Command line: ingest documents, search them, and measure retrieval quality."""
+"""Command line: index documents, search them, ask questions, serve the web app, and measure
+retrieval quality."""
 
 from __future__ import annotations
 
@@ -28,25 +29,39 @@ def _progress(label: str):
 def _embedder(settings: Settings, model: str | None = None):
     from .embeddings import FastEmbedEmbedder
 
-    return FastEmbedEmbedder(model or settings.dense_model, settings.model_cache_dir)
+    return FastEmbedEmbedder(
+        model or settings.dense_model, settings.model_cache_dir, threads=settings.embed_threads
+    )
 
 
 def _reranker(settings: Settings):
     from .rerank import CrossEncoderReranker
 
-    return CrossEncoderReranker(settings.rerank_model, settings.model_cache_dir)
+    return CrossEncoderReranker(
+        settings.rerank_model, settings.model_cache_dir, threads=settings.embed_threads
+    )
 
 
 def cmd_ingest(args: argparse.Namespace, settings: Settings) -> int:
     from .documents import load_directory
     from .index import HybridIndex
 
-    docs = load_directory(args.path)
+    if args.beir:
+        from .evaluation import beir
+
+        docs = beir.load_corpus(args.path)
+    else:
+        docs = load_directory(args.path)
     if not docs:
         print(f"No .txt, .md or .pdf files with text found in {args.path}", file=sys.stderr)
         return 1
     chunks = chunk_documents(docs, settings.chunk_words, settings.overlap_words)
-    index = HybridIndex(args.index_dir, _embedder(settings), qdrant_url=settings.qdrant_url)
+    index = HybridIndex(
+        args.index_dir,
+        _embedder(settings),
+        qdrant_url=settings.qdrant_url,
+        qdrant_api_key=settings.qdrant_api_key,
+    )
     try:
         meta = index.build(
             chunks,
@@ -81,6 +96,7 @@ def cmd_search(args: argparse.Namespace, settings: Settings) -> int:
         _embedder(settings, meta["dense_model"]),
         collection=meta["collection"],
         qdrant_url=settings.qdrant_url,
+        qdrant_api_key=settings.qdrant_api_key,
     )
     try:
         retriever = Retriever(index, _reranker(settings) if args.rerank else None)
@@ -100,6 +116,73 @@ def cmd_search(args: argparse.Namespace, settings: Settings) -> int:
         )
         print(textwrap.indent(textwrap.fill(textwrap.shorten(hit.chunk.text, 400), 96), "    "))
         print()
+    return 0
+
+
+def cmd_ask(args: argparse.Namespace, settings: Settings) -> int:
+    from dataclasses import replace
+
+    from .index import read_meta
+    from .service import KnowledgeBase
+
+    settings = replace(settings, index_dir=args.index_dir)
+    if not read_meta(args.index_dir):
+        print(
+            f"No index in {args.index_dir}; run `rag-assistant ingest PATH` first", file=sys.stderr
+        )
+        return 1
+    kb = KnowledgeBase(settings)
+    final: dict = {}
+    try:
+        for event in kb.answerer.stream(
+            args.question, k=args.k, mode=args.mode, rerank=args.rerank
+        ):
+            if event["type"] == "token" and not args.json:
+                print(event["text"], end="", flush=True)
+            elif event["type"] == "done":
+                final = event
+    finally:
+        kb.close()
+
+    if args.json:
+        print(json.dumps({k: v for k, v in final.items() if k != "type"}, indent=2))
+        return 0
+    print("\n")
+    for warning in final.get("warnings", []):
+        print(f"! {warning}")
+    how = final["method"] if final["method"] != "llm" else f"llm: {final['model']}"
+    timings = ", ".join(f"{name} {ms:.0f} ms" for name, ms in final["timings_ms"].items())
+    print(f"({how}; {timings})\n")
+    for source in final["sources"]:
+        mark = "*" if source["cited"] else " "
+        title = source["title"] or source["doc_id"]
+        print(f"{mark}[{source['number']}] {title}  ({source['source']})")
+        print(textwrap.indent(textwrap.fill(textwrap.shorten(source["text"], 300), 96), "     "))
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
+    import uvicorn
+
+    from .api import create_app
+
+    # One process: the embedded index lives in memory and is changed in place.
+    uvicorn.run(
+        create_app(settings),
+        host=args.host,
+        port=args.port,
+        log_config=None,
+        proxy_headers=False,
+        timeout_graceful_shutdown=10,
+    )
+    return 0
+
+
+def cmd_fetch_models(args: argparse.Namespace, settings: Settings) -> int:
+    embedder = _embedder(settings)
+    print(f"Embedding model ready: {embedder.name} ({embedder.dim} dimensions)")
+    if args.rerank:
+        print(f"Reranker ready: {_reranker(settings).name}")
     return 0
 
 
@@ -132,6 +215,7 @@ def cmd_eval(args: argparse.Namespace, settings: Settings) -> int:
         _embedder(settings),
         collection=f"beir-{dataset.name}",
         qdrant_url=settings.qdrant_url,
+        qdrant_api_key=settings.qdrant_api_key,
     )
     try:
         meta = read_meta(index_dir)
@@ -193,6 +277,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("ingest", help="index a folder of .txt, .md and .pdf files")
     p.add_argument("path", type=Path)
+    p.add_argument(
+        "--beir", action="store_true", help="PATH is a BEIR dataset: index its corpus.jsonl"
+    )
     p.add_argument("--index-dir", type=Path, default=settings.index_dir)
     p.set_defaults(func=cmd_ingest)
 
@@ -204,6 +291,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="print results as JSON")
     p.add_argument("--index-dir", type=Path, default=settings.index_dir)
     p.set_defaults(func=cmd_search)
+
+    p = sub.add_parser("ask", help="answer a question from the index, with citations")
+    p.add_argument("question")
+    p.add_argument("-k", type=int, default=None, help="passages to answer from")
+    p.add_argument("--mode", choices=["bm25", "dense", "hybrid"], default="hybrid")
+    p.add_argument("--rerank", action="store_true", help="rerank with a cross-encoder")
+    p.add_argument("--json", action="store_true", help="print the answer as JSON")
+    p.add_argument("--index-dir", type=Path, default=settings.index_dir)
+    p.set_defaults(func=cmd_ask)
+
+    p = sub.add_parser("serve", help="run the web app and HTTP API")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=int(os.environ.get("PORT") or 8000))
+    p.set_defaults(func=cmd_serve)
+
+    p = sub.add_parser("fetch-models", help="download the models into the model cache")
+    p.add_argument("--rerank", action="store_true", help="also fetch the reranker")
+    p.set_defaults(func=cmd_fetch_models)
 
     p = sub.add_parser("download", help="download a BEIR dataset, e.g. scifact")
     p.add_argument("name")
@@ -229,7 +334,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    return args.func(args, Settings())
+    settings = Settings()
+    try:
+        settings.validate()
+    except ValueError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 2
+    return args.func(args, settings)
 
 
 if __name__ == "__main__":

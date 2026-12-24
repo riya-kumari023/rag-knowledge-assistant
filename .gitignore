@@ -6,3 +6,5 @@ __pycache__/
 # downloaded datasets, model files and built indexes are reproducible: see README
 data/
 storage/
+# local settings and secrets
+.env

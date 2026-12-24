@@ -38,15 +38,20 @@ def download(name: str, dest: Path) -> Path:
     return target
 
 
-def load(path: Path, split: str = "test") -> BeirDataset:
-    path = Path(path)
-    with (path / "corpus.jsonl").open(encoding="utf-8") as f:
-        corpus = [
+def load_corpus(path: Path) -> list[Document]:
+    """The documents of a BEIR dataset (its corpus.jsonl)."""
+    with (Path(path) / "corpus.jsonl").open(encoding="utf-8") as f:
+        return [
             Document(
                 id=str(d["_id"]), text=d["text"], title=d.get("title", ""), source=str(d["_id"])
             )
             for d in map(json.loads, f)
         ]
+
+
+def load(path: Path, split: str = "test") -> BeirDataset:
+    path = Path(path)
+    corpus = load_corpus(path)
     qrels: dict[str, dict[str, int]] = {}
     with (path / "qrels" / f"{split}.tsv").open(encoding="utf-8") as f:
         for row in csv.DictReader(f, delimiter="\t"):

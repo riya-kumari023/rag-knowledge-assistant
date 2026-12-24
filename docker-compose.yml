@@ -1,0 +1,35 @@
+# The app plus Ollama, for answers from an open model running on your own machine.
+#
+#   docker compose up -d --build
+#   docker compose exec ollama ollama pull qwen2.5:3b     # once; about 2 GB
+#   open http://localhost:8000
+#
+# Uploaded documents are kept in the `index` volume. Set RAG_ADMIN_TOKEN (e.g. in a .env file
+# next to this one) to enable uploads; RAG_LLM_MODEL picks another Ollama model.
+services:
+  app:
+    build: .
+    image: rag-assistant
+    ports:
+      - "8000:8000"
+    environment:
+      RAG_LLM_BASE_URL: http://ollama:11434/v1
+      RAG_LLM_MODEL: ${RAG_LLM_MODEL:-qwen2.5:3b}
+      RAG_LLM_TIMEOUT: "300"
+      RAG_ADMIN_TOKEN: ${RAG_ADMIN_TOKEN:-}
+      RAG_LOG_FORMAT: text
+    volumes:
+      - index:/data/index
+    depends_on:
+      - ollama
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:latest
+    volumes:
+      - ollama:/root/.ollama
+    restart: unless-stopped
+
+volumes:
+  index:
+  ollama:

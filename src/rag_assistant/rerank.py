@@ -15,13 +15,21 @@ class Reranker(Protocol):
 
 
 class CrossEncoderReranker:
-    def __init__(self, model_name: str, cache_dir: Path | None = None, batch_size: int = 32):
+    def __init__(
+        self,
+        model_name: str,
+        cache_dir: Path | None = None,
+        batch_size: int = 32,
+        threads: int | None = None,
+    ):
         from fastembed.rerank.cross_encoder import TextCrossEncoder
 
         self.name = model_name
         self.batch_size = batch_size
         self._model = TextCrossEncoder(
-            model_name=model_name, cache_dir=str(cache_dir) if cache_dir else None
+            model_name=model_name,
+            cache_dir=str(cache_dir) if cache_dir else None,
+            threads=threads,
         )
 
     def score(self, query: str, texts: Sequence[str]) -> list[float]:

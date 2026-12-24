@@ -1,0 +1,44 @@
+# Render Blueprint: the app as a free Docker web service (0.1 CPU, 512 MB; it uses about 340 MB).
+#
+# In the Render dashboard: New > Blueprint > choose this repository. Render asks once for
+# RAG_LLM_API_KEY (a free key from https://console.groq.com/keys). Without a key the app still
+# works and answers by extracting sentences from the passages.
+#
+# Free services sleep after 15 minutes without traffic and take about a minute to wake up.
+# Their disk is not persistent: documents uploaded at runtime are lost on restart, while the
+# SciFact demo index is part of the image and always there.
+services:
+  - type: web
+    name: rag-knowledge-assistant
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /healthz
+    # Deploy a commit only after its GitHub Actions checks pass.
+    autoDeployTrigger: checksPass
+    envVars:
+      # Answers from an open-weight model on Groq's free plan (OpenAI-compatible API).
+      - key: RAG_LLM_BASE_URL
+        value: https://api.groq.com/openai/v1
+      - key: RAG_LLM_MODEL
+        value: openai/gpt-oss-20b
+      - key: RAG_LLM_EXTRA
+        value: '{"reasoning_effort": "low"}'
+      - key: RAG_LLM_MAX_TOKENS
+        value: "1200"
+      - key: RAG_LLM_API_KEY
+        sync: false
+      # Uploading and deleting documents needs this token (see it in the dashboard).
+      - key: RAG_ADMIN_TOKEN
+        generateValue: true
+      # One ONNX thread: the free plan has a tenth of a CPU.
+      - key: RAG_EMBED_THREADS
+        value: "1"
+      # Cloudflare sits in front of Render and sets these; clients cannot forge them.
+      - key: RAG_CLIENT_IP_HEADER
+        value: True-Client-IP,CF-Connecting-IP
+      # Per visitor, and for everyone together: keeps the free LLM quota from running out.
+      - key: RAG_RATE_LIMIT
+        value: "10"
+      - key: RAG_GLOBAL_RATE_LIMIT
+        value: "30"

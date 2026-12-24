@@ -45,6 +45,6 @@ def test_rebuild_replaces_old_contents(tmp_path):
         idx.build(chunk_documents([Document("new", "New text about glaciers.")]))
         assert idx.lexical_search("volcanoes", k=5) == []
         assert idx.dense_search("glaciers", k=5)[0][0].doc_id == "new"
-        assert idx.client.count(idx.collection).count == 1
+        assert idx.count() == 1
     finally:
         idx.close()

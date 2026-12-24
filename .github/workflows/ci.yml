@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -17,7 +20,37 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - run: pip install -e ".[dev]"
-      - run: ruff check src tests
-      - run: ruff format --check src tests
-      # Tests use a hashing embedder, so they download no models and need no network.
+      - run: ruff check src tests scripts
+      - run: ruff format --check src tests scripts
+      # Tests use a hashing embedder and fake language models: no model downloads, no network.
       - run: pytest -q
+
+  docker:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      # Without the demo corpus, to keep CI quick; the deployed image builds the SciFact index.
+      - name: Build the image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: rag-assistant:ci
+          build-args: DEMO_CORPUS=none
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test the container
+        run: |
+          docker run -d --name app -p 8000:8000 -e RAG_ADMIN_TOKEN=ci-token rag-assistant:ci
+          for i in $(seq 1 60); do curl -fs localhost:8000/healthz && break; sleep 1; done
+          curl -fs localhost:8000/api/info
+          printf 'Pytest is a testing framework for Python.\n' > notes.txt
+          curl -fs -X POST localhost:8000/api/documents -H 'Authorization: Bearer ci-token' -F files=@notes.txt
+          curl -fs -X POST localhost:8000/api/ask -H 'Content-Type: application/json' \
+            -d '{"question": "What is pytest?"}' | tee answer.json
+          grep -q '"citations":\[1\]' answer.json
+      - name: Container logs
+        if: always()
+        run: docker logs app

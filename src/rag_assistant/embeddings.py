@@ -23,13 +23,21 @@ class Embedder(Protocol):
 class FastEmbedEmbedder:
     """Sentence embeddings with fastembed: ONNX Runtime, no PyTorch, quick on a CPU."""
 
-    def __init__(self, model_name: str, cache_dir: Path | None = None, batch_size: int = 64):
+    def __init__(
+        self,
+        model_name: str,
+        cache_dir: Path | None = None,
+        batch_size: int = 64,
+        threads: int | None = None,
+    ):
         from fastembed import TextEmbedding
 
         self.name = model_name
         self.batch_size = batch_size
         self._model = TextEmbedding(
-            model_name=model_name, cache_dir=str(cache_dir) if cache_dir else None
+            model_name=model_name,
+            cache_dir=str(cache_dir) if cache_dir else None,
+            threads=threads,
         )
         self.dim = int(self._model.embedding_size)
 
