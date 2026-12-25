@@ -14,7 +14,9 @@ def _env(name: str, default: str) -> str:
 
 
 def _env_optional(name: str) -> str | None:
-    return os.environ.get(name) or None
+    # Whitespace around a value is never meant: a key pasted into a dashboard often brings a
+    # trailing newline, which makes every request to the LLM fail before it is sent.
+    return os.environ.get(name, "").strip() or None
 
 
 def _env_int(name: str, default: int) -> int:

@@ -5,6 +5,9 @@ Retrieval is hybrid (keyword + embeddings) and measured on a public benchmark; a
 from any open model, from Ollama on a laptop to a free hosted API. The whole service runs on a
 CPU in about 340 MB of memory, small enough for a free hosting tier.
 
+**Live demo: <https://rag-knowledge-assistant-lj94.onrender.com>** (free plan: the first visit
+after a quiet spell takes about a minute while the service wakes up).
+
 - **Cited answers.** Every sentence cites the numbered passages behind it, like `[1][3]`. The
   service checks the citations, flags answers that cite nothing, and shows the passages next to
   the answer.
@@ -217,7 +220,8 @@ Gemma 4, Google's open-weight model, on the free tier of the
 1. Create a free Gemini API key at <https://aistudio.google.com/apikey> (optional: without it,
    answers are extractive).
 2. In Render, choose **New > Blueprint** and pick this repository. [render.yaml](render.yaml)
-   defines the service; Render asks for `RAG_LLM_API_KEY`.
+   defines the service; Render asks for `RAG_LLM_API_KEY` (spaces or a newline pasted around
+   the key are ignored).
 3. Render builds the image (the SciFact index is built during the build, about 10 minutes the
    first time) and serves it at `https://<name>.onrender.com`. Later pushes deploy after CI
    passes.

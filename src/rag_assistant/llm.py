@@ -333,6 +333,15 @@ class OpenAICompatibleLLM:
                     self._sleep(delay)
                     continue
                 raise error
+            if isinstance(item, httpx.LocalProtocolError):
+                # The request could not even be built, usually because the API key holds a
+                # character a header cannot carry. Retrying cannot help, and the error's own
+                # text quotes the header, key included, so it is left out of the message.
+                raise LLMError(
+                    "the request to the LLM could not be built; check RAG_LLM_API_KEY for "
+                    "stray characters such as a newline or a space",
+                    reason="its settings are invalid",
+                ) from None
             if isinstance(item, httpx.TransportError):
                 if produced:
                     raise LLMError(

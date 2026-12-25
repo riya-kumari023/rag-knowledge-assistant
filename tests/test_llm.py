@@ -1,4 +1,6 @@
 import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import httpx
 import pytest
@@ -121,6 +123,62 @@ def test_unreachable_server_raises_after_retries():
         list(llm.stream([]))
     assert len(sleeps) == 2
     assert "llm.test" not in info.value.reason
+
+
+def test_a_request_that_cannot_be_built_is_not_retried_and_hides_the_key():
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        raise httpx.LocalProtocolError("Illegal header value b'Bearer secret\\n'")
+
+    llm, sleeps = make_llm(handler)
+    with pytest.raises(LLMError) as info:
+        list(llm.stream([]))
+    assert len(calls) == 1 and sleeps == []
+    assert info.value.reason == "its settings are invalid"
+    assert "RAG_LLM_API_KEY" in str(info.value)
+    assert "secret" not in str(info.value)
+    assert info.value.__cause__ is None and info.value.__suppress_context__
+
+
+def test_a_key_ending_in_a_newline_fails_once_on_a_real_connection():
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    sleeps: list[float] = []
+    llm = OpenAICompatibleLLM(
+        f"http://127.0.0.1:{server.server_address[1]}/v1",
+        "test-model",
+        api_key="secret\n",
+        sleep=sleeps.append,
+    )
+    try:
+        with pytest.raises(LLMError) as info:
+            list(llm.stream([]))
+    finally:
+        llm.close()
+        server.shutdown()
+        server.server_close()
+    assert info.value.reason == "its settings are invalid"
+    assert sleeps == []
+
+
+def test_whitespace_around_settings_is_dropped(monkeypatch):
+    monkeypatch.setenv("RAG_LLM_API_KEY", "  secret\n")
+    monkeypatch.setenv("RAG_LLM_MODEL", "test-model \r\n")
+    monkeypatch.setenv("RAG_ADMIN_TOKEN", " \n")
+    settings = Settings()
+    assert settings.llm_api_key == "secret"
+    assert settings.llm_model == "test-model"
+    assert settings.admin_token is None
 
 
 @pytest.mark.parametrize(
