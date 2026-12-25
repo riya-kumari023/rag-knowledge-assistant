@@ -3,7 +3,15 @@ import json
 import httpx
 import pytest
 
-from rag_assistant.llm import LLMError, OpenAICompatibleLLM, iter_sse_deltas, strip_thinking
+from rag_assistant.config import Settings
+from rag_assistant.llm import (
+    LLMError,
+    OpenAICompatibleLLM,
+    from_settings,
+    iter_sse_deltas,
+    strip_reasoning,
+    strip_thinking,
+)
 
 
 def sse_body(*pieces: str, done: bool = True) -> bytes:
@@ -129,3 +137,68 @@ def test_strip_thinking_removes_reasoning_even_when_tags_are_split(pieces):
 
 def test_strip_thinking_keeps_text_that_only_looks_like_a_tag_start():
     assert "".join(strip_thinking(["a < b and c <", "d"])) == "a < b and c <d"
+
+
+@pytest.mark.parametrize(
+    "pieces",
+    [
+        ["<thought>*   Question: plan it</thought>The answer [1]."],
+        ["<thou", "ght>plan", " it</tho", "ught>The answer [1]."],
+        ["<think>plan</think><thought>more</thought>The answer [1]."],
+        ["The answer [1]."],
+    ],
+)
+def test_strip_reasoning_removes_gemma_thoughts_and_think_sections(pieces):
+    assert "".join(strip_reasoning(pieces)) == "The answer [1]."
+
+
+def test_retries_come_from_settings(monkeypatch):
+    monkeypatch.setenv("RAG_LLM_BASE_URL", "http://llm.test/v1")
+    monkeypatch.setenv("RAG_LLM_MODEL", "test-model")
+    monkeypatch.setenv("RAG_LLM_MAX_RETRIES", "4")
+    llm = from_settings(Settings())
+    assert llm is not None and llm.max_retries == 4
+    llm.close()
+
+
+def test_retries_setting_is_validated(monkeypatch):
+    monkeypatch.setenv("RAG_LLM_MAX_RETRIES", "-1")
+    with pytest.raises(ValueError, match="RAG_LLM_MAX_RETRIES"):
+        Settings().validate()
+
+
+def gemini_quota_error(delay: str) -> httpx.Response:
+    body = [
+        {
+            "error": {
+                "code": 429,
+                "message": "Quota exceeded for metric: input tokens per minute.",
+                "status": "RESOURCE_EXHAUSTED",
+                "details": [
+                    {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": delay}
+                ],
+            }
+        }
+    ]
+    return httpx.Response(429, json=body)
+
+
+def test_a_long_retry_delay_in_the_body_fails_at_once():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return gemini_quota_error("56s")
+
+    llm, sleeps = make_llm(handler)
+    with pytest.raises(LLMError) as info:
+        list(llm.stream([]))
+    assert info.value.status == 429 and len(calls) == 1 and sleeps == []
+
+
+def test_a_short_retry_delay_in_the_body_is_waited_for():
+    responses = [gemini_quota_error("2s"), httpx.Response(200, content=sse_body("ok"))]
+
+    llm, sleeps = make_llm(lambda request: responses.pop(0))
+    assert "".join(llm.stream([])) == "ok"
+    assert sleeps == [2.0]

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import Any, Protocol
@@ -53,6 +54,16 @@ def _error_message(response: httpx.Response) -> str:
     if isinstance(error, dict):
         return str(error.get("message") or error)[:300]
     return str(error)[:300]
+
+
+def _retry_after(response: httpx.Response) -> str | None:
+    """How long the server asks us to wait: the Retry-After header, or the RetryInfo detail
+    (e.g. "retryDelay": "56s") that Google's Gemini API puts in the body instead."""
+    header = response.headers.get("retry-after")
+    if header:
+        return header
+    match = re.search(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"', response.text)
+    return match.group(1) if match else None
 
 
 def _error_for(response: httpx.Response) -> LLMError:
@@ -151,6 +162,19 @@ def strip_thinking(
         yield buffer
 
 
+# Reasoning that models write into the answer text: Qwen 3 and DeepSeek R1 use <think>, Gemma 4
+# uses <thought> when its thinking is on.
+THINKING_TAGS = (("<think>", "</think>"), ("<thought>", "</thought>"))
+
+
+def strip_reasoning(pieces: Iterable[str]) -> Iterator[str]:
+    """Drop every kind of reasoning section in THINKING_TAGS from a streamed answer."""
+    stream = iter(pieces)
+    for open_tag, close_tag in THINKING_TAGS:
+        stream = strip_thinking(stream, open_tag, close_tag)
+    return stream
+
+
 class OpenAICompatibleLLM:
     """Streams chat completions from any server that speaks the OpenAI chat API."""
 
@@ -213,7 +237,7 @@ class OpenAICompatibleLLM:
                     if response.status_code != 200:
                         response.read()
                         error = _error_for(response)
-                        delay = self._retry_delay(attempt, response.headers.get("retry-after"))
+                        delay = self._retry_delay(attempt, _retry_after(response))
                         if error.retryable and attempt < self.max_retries and delay is not None:
                             log.warning("%s; retrying in %.1fs", error, delay)
                             self._sleep(delay)
@@ -255,4 +279,5 @@ def from_settings(settings) -> OpenAICompatibleLLM | None:
         max_tokens=settings.llm_max_tokens,
         temperature=settings.llm_temperature,
         extra=settings.llm_extra,
+        max_retries=settings.llm_max_retries,
     )

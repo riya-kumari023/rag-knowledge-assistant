@@ -97,6 +97,9 @@ class Settings:
     llm_timeout: float = field(default_factory=lambda: _env_float("RAG_LLM_TIMEOUT", 60.0))
     llm_max_tokens: int = field(default_factory=lambda: _env_int("RAG_LLM_MAX_TOKENS", 800))
     llm_temperature: float = field(default_factory=lambda: _env_float("RAG_LLM_TEMPERATURE", 0.1))
+    # Retries after a rate limit (429), a server error (5xx) or a failed connection, before
+    # any text arrives; free hosted models are often briefly overloaded.
+    llm_max_retries: int = field(default_factory=lambda: _env_int("RAG_LLM_MAX_RETRIES", 2))
     # Extra fields for the request body, e.g. {"reasoning_effort": "low"}.
     llm_extra: dict[str, Any] = field(default_factory=lambda: _env_json_object("RAG_LLM_EXTRA"))
     answer_passages: int = field(default_factory=lambda: _env_int("RAG_ANSWER_PASSAGES", 5))
@@ -136,6 +139,8 @@ class Settings:
         """Fail at startup, with a clear message, on settings that would fail later."""
         if self.llm_base_url and not self.llm_model:
             raise ValueError("RAG_LLM_BASE_URL is set, so RAG_LLM_MODEL must be set too")
+        if not 0 <= self.llm_max_retries <= 10:
+            raise ValueError("RAG_LLM_MAX_RETRIES must be between 0 and 10")
         if not 1 <= self.answer_passages <= 20:
             raise ValueError("RAG_ANSWER_PASSAGES must be between 1 and 20")
         if self.log_format not in {"text", "json"}:

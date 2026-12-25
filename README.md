@@ -195,11 +195,12 @@ disabled unless `RAG_ADMIN_TOKEN` is set.
 
 ## Deploy for free
 
-The repository deploys as is to [Render](https://render.com)'s free plan, with answers from an
-open-weight model on [Groq](https://console.groq.com)'s free plan:
+The repository deploys as is to [Render](https://render.com)'s free plan, with answers from
+Gemma 4, Google's open-weight model, on the free tier of the
+[Gemini API](https://aistudio.google.com):
 
-1. Create a free Groq API key at <https://console.groq.com/keys> (optional: without it, answers
-   are extractive).
+1. Create a free Gemini API key at <https://aistudio.google.com/apikey> (optional: without it,
+   answers are extractive).
 2. In Render, choose **New > Blueprint** and pick this repository. [render.yaml](render.yaml)
    defines the service; Render asks for `RAG_LLM_API_KEY`.
 3. Render builds the image (the SciFact index is built during the build, about 10 minutes the
@@ -208,9 +209,11 @@ open-weight model on [Groq](https://console.groq.com)'s free plan:
 
 What to expect from free plans: the service sleeps after 15 minutes without traffic and takes
 about a minute to wake; its disk is not persistent, so uploaded documents disappear on restart
-(the demo index is in the image). Groq's free plan has daily request limits; when they run out,
-answers fall back to extraction until the quota resets. Any other OpenAI-compatible provider
-works by changing `RAG_LLM_BASE_URL`, `RAG_LLM_MODEL` and `RAG_LLM_API_KEY`.
+(the demo index is in the image). The Gemini API free tier has per-minute and daily request
+limits; when they run out, answers fall back to extraction until the quota resets. Any other
+OpenAI-compatible provider, such as Groq, works by changing `RAG_LLM_BASE_URL`,
+`RAG_LLM_MODEL`, `RAG_LLM_EXTRA` and `RAG_LLM_API_KEY` ([.env.example](.env.example) has
+examples).
 
 The same image runs anywhere Docker does (a VPS, Cloud Run, Fly.io, a Hugging Face Docker
 Space); it listens on `$PORT`.
@@ -222,9 +225,10 @@ All settings are environment variables; [.env.example](.env.example) lists every
 | Variable | Default | Meaning |
 |---|---|---|
 | `RAG_LLM_BASE_URL` | (empty) | OpenAI-compatible API for answers; empty means extractive answers |
-| `RAG_LLM_MODEL` | (empty) | model name, e.g. `qwen2.5:3b` (Ollama), `openai/gpt-oss-20b` (Groq) |
+| `RAG_LLM_MODEL` | (empty) | model name, e.g. `qwen2.5:3b` (Ollama), `gemma-4-26b-a4b-it` (Gemini API) |
 | `RAG_LLM_API_KEY` | (empty) | API key, if the provider needs one |
 | `RAG_LLM_EXTRA` | `{}` | extra request fields as JSON, e.g. `{"reasoning_effort": "low"}` |
+| `RAG_LLM_MAX_RETRIES` | `2` | retries after a rate limit, server error or failed connection |
 | `RAG_ANSWER_PASSAGES` | `5` | passages an answer is written from |
 | `RAG_ADMIN_TOKEN` | (empty) | enables uploading and deleting documents |
 | `RAG_RATE_LIMIT` | `20` | requests a minute per client (`0` turns limiting off) |

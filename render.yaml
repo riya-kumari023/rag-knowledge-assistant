@@ -1,8 +1,8 @@
 # Render Blueprint: the app as a free Docker web service (0.1 CPU, 512 MB; it uses about 340 MB).
 #
 # In the Render dashboard: New > Blueprint > choose this repository. Render asks once for
-# RAG_LLM_API_KEY (a free key from https://console.groq.com/keys). Without a key the app still
-# works and answers by extracting sentences from the passages.
+# RAG_LLM_API_KEY (a free Gemini API key from https://aistudio.google.com/apikey). Without a key
+# the app still works and answers by extracting sentences from the passages.
 #
 # Free services sleep after 15 minutes without traffic and take about a minute to wake up.
 # Their disk is not persistent: documents uploaded at runtime are lost on restart, while the
@@ -17,15 +17,19 @@ services:
     # Deploy a commit only after its GitHub Actions checks pass.
     autoDeployTrigger: checksPass
     envVars:
-      # Answers from an open-weight model on Groq's free plan (OpenAI-compatible API).
+      # Answers from Gemma 4, Google's open-weight model, on the Gemini API free tier through its
+      # OpenAI-compatible endpoint. "minimal" turns Gemma's thinking off, for faster answers.
       - key: RAG_LLM_BASE_URL
-        value: https://api.groq.com/openai/v1
+        value: https://generativelanguage.googleapis.com/v1beta/openai
       - key: RAG_LLM_MODEL
-        value: openai/gpt-oss-20b
+        value: gemma-4-26b-a4b-it
       - key: RAG_LLM_EXTRA
-        value: '{"reasoning_effort": "low"}'
+        value: '{"reasoning_effort": "minimal"}'
       - key: RAG_LLM_MAX_TOKENS
         value: "1200"
+      # The free Gemma models are often briefly overloaded (503): retry a few times first.
+      - key: RAG_LLM_MAX_RETRIES
+        value: "3"
       - key: RAG_LLM_API_KEY
         sync: false
       # Uploading and deleting documents needs this token (see it in the dashboard).

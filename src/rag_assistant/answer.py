@@ -17,7 +17,7 @@ from py_rust_stemmers import SnowballStemmer
 
 from .chunking import split_sentences
 from .documents import Chunk
-from .llm import ChatModel, LLMError, Message, strip_thinking
+from .llm import ChatModel, LLMError, Message, strip_reasoning
 from .retriever import Hit
 
 log = logging.getLogger(__name__)
@@ -242,7 +242,7 @@ class Answerer:
         pieces: list[str] = []
         first = time.perf_counter()
         try:
-            for piece in strip_thinking(
+            for piece in strip_reasoning(
                 self.llm.stream(build_messages(answer.question, answer.sources))
             ):
                 if not pieces:
