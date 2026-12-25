@@ -100,9 +100,19 @@ class Settings:
     # Retries after a rate limit (429), a server error (5xx) or a failed connection, before
     # any text arrives; free hosted models are often briefly overloaded.
     llm_max_retries: int = field(default_factory=lambda: _env_int("RAG_LLM_MAX_RETRIES", 2))
+    # Seconds, across retries, for the model to start answering before the answer falls back
+    # to extraction (0: no limit beyond RAG_LLM_TIMEOUT and the retries).
+    llm_start_timeout: float = field(
+        default_factory=lambda: _env_float("RAG_LLM_START_TIMEOUT", 0.0)
+    )
     # Extra fields for the request body, e.g. {"reasoning_effort": "low"}.
     llm_extra: dict[str, Any] = field(default_factory=lambda: _env_json_object("RAG_LLM_EXTRA"))
     answer_passages: int = field(default_factory=lambda: _env_int("RAG_ANSWER_PASSAGES", 5))
+    # Finished answers kept in memory, so repeated questions are answered at once (0: off).
+    answer_cache_size: int = field(default_factory=lambda: _env_int("RAG_ANSWER_CACHE_SIZE", 256))
+    answer_cache_ttl: float = field(
+        default_factory=lambda: _env_float("RAG_ANSWER_CACHE_TTL", 3600.0)
+    )
 
     # --- web service -------------------------------------------------------------------------
     # Uploading and deleting documents needs this token; unset, those endpoints are disabled.
@@ -139,8 +149,12 @@ class Settings:
         """Fail at startup, with a clear message, on settings that would fail later."""
         if self.llm_base_url and not self.llm_model:
             raise ValueError("RAG_LLM_BASE_URL is set, so RAG_LLM_MODEL must be set too")
+        if self.llm_start_timeout < 0:
+            raise ValueError("RAG_LLM_START_TIMEOUT cannot be negative")
         if not 0 <= self.llm_max_retries <= 10:
             raise ValueError("RAG_LLM_MAX_RETRIES must be between 0 and 10")
+        if self.answer_cache_size < 0 or self.answer_cache_ttl < 0:
+            raise ValueError("RAG_ANSWER_CACHE_SIZE and RAG_ANSWER_CACHE_TTL cannot be negative")
         if not 1 <= self.answer_passages <= 20:
             raise ValueError("RAG_ANSWER_PASSAGES must be between 1 and 20")
         if self.log_format not in {"text", "json"}:

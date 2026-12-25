@@ -30,8 +30,16 @@ services:
       # The free Gemma models are often briefly overloaded (503): retry a few times first.
       - key: RAG_LLM_MAX_RETRIES
         value: "3"
+      # They also sometimes queue a request for a minute or more: past 20 s, answer from the
+      # passages instead of keeping the visitor waiting.
+      - key: RAG_LLM_START_TIMEOUT
+        value: "20"
       - key: RAG_LLM_API_KEY
         sync: false
+      # The demo documents never change, so answers can be reused for a day: repeated
+      # questions are instant and spend none of the free quota.
+      - key: RAG_ANSWER_CACHE_TTL
+        value: "86400"
       # Uploading and deleting documents needs this token (see it in the dashboard).
       - key: RAG_ADMIN_TOKEN
         generateValue: true

@@ -9,6 +9,7 @@ from rag_assistant import __version__
 from rag_assistant.api import create_app
 from rag_assistant.config import Settings
 from rag_assistant.embeddings import HashingEmbedder
+from rag_assistant.llm import LLMError
 from rag_assistant.service import KnowledgeBase, safe_filename
 
 TOKEN = "s3cret-token"
@@ -80,6 +81,7 @@ def test_health_info_and_home_page(make_client):
     assert home.status_code == 200
     assert "Knowledge Assistant" in home.text and f"v={__version__}" in home.text
     assert client.get("/static/app.js").status_code == 200
+    assert client.get("/static/theme.js").status_code == 200
 
 
 def test_readyz_reports_an_empty_index(make_client):
@@ -114,6 +116,68 @@ def test_ask_streams_server_sent_events(make_client):
     events = parse_sse(response.text)
     assert [e["type"] for e in events] == ["sources", "token", "token", "done"]
     assert events[-1]["grounded"] is True
+
+
+class CountingLLM(EchoLLM):
+    def __init__(self, fail=False):
+        self.calls = 0
+        self.fail = fail
+
+    def stream(self, messages):
+        self.calls += 1
+        if self.fail:
+            raise LLMError("down", reason="it could not be reached")
+        yield from super().stream(messages)
+
+
+def test_a_repeated_question_is_answered_from_the_cache(make_client):
+    llm = CountingLLM()
+    client = make_client(llm=llm)
+    first = client.post("/api/ask", json={"question": "How do field mills work?"}).json()
+    again = client.post("/api/ask", json={"question": "how do field   mills work", "stream": True})
+    events = parse_sse(again.text)
+    assert llm.calls == 1
+    assert first["cached"] is False
+    assert [e["type"] for e in events] == ["sources", "token", "done"]
+    done = events[-1]
+    assert done["cached"] is True and done["question"] == "how do field   mills work"
+    assert done["answer"] == first["answer"] and done["citations"] == first["citations"]
+    assert events[1]["text"] == first["answer"]
+    assert "rag_answer_cache_hits_total 1" in client.get("/metrics").text
+
+    # Other search settings are a different question.
+    client.post("/api/ask", json={"question": "How do field mills work?", "k": 2})
+    assert llm.calls == 2
+
+
+def test_changing_the_documents_empties_the_cache(make_client):
+    llm = CountingLLM()
+    client = make_client(llm=llm)
+    client.post("/api/ask", json={"question": "How do field mills work?"})
+    files = {"files": ("mills.md", b"# Mills\n\nField mills spin.", "text/markdown")}
+    assert client.post("/api/documents", files=files, headers=AUTH).status_code == 201
+    client.post("/api/ask", json={"question": "How do field mills work?"})
+    assert llm.calls == 2
+
+
+def test_fallback_answers_are_not_cached(make_client):
+    llm = CountingLLM(fail=True)
+    client = make_client(llm=llm)
+    for _ in range(2):
+        body = client.post("/api/ask", json={"question": "How do field mills work?"}).json()
+        assert body["method"] == "extractive" and body["cached"] is False
+    assert llm.calls == 2
+
+
+def test_feedback_is_counted(make_client):
+    client = make_client()
+    vote = {"question": "How do field mills work?", "vote": "up", "method": "llm"}
+    assert client.post("/api/feedback", json=vote).status_code == 204
+    assert client.post("/api/feedback", json={**vote, "vote": "down"}).status_code == 204
+    assert client.post("/api/feedback", json={**vote, "vote": "meh"}).status_code == 422
+    metrics = client.get("/metrics").text
+    assert 'rag_feedback_total{vote="up"} 1' in metrics
+    assert 'rag_feedback_total{vote="down"} 1' in metrics
 
 
 def test_extractive_answers_when_no_llm_is_configured(make_client, tmp_path):

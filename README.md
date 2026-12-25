@@ -12,10 +12,17 @@ CPU in about 340 MB of memory, small enough for a free hosting tier.
   nDCG@10 0.734 on BEIR SciFact, 5.0 points above BM25 alone ([results](#results-retrieval)).
 - **Works without a language model.** With no model configured, or when the model is down or
   out of quota, answers are extracted from the best-matching passage sentences instead.
+- **A web page made for checking answers.** Hover a citation to read its passage; the
+  question's words are marked in every passage; passages the answer did not cite fold away.
+  Answers stream in with live progress and can be copied, shared as a link, asked again and
+  rated. Light and dark themes, keyboard shortcuts, and no build step or CDN.
 - **Production service.** FastAPI with streaming answers, a web page, rate limits, an admin
   token for document changes, security headers, request ids, JSON logs, Prometheus metrics,
-  health checks, a non-root Docker image with the model and index baked in, and CI that
-  smoke-tests the container.
+  health checks, an answer cache, a non-root Docker image with the model and index baked in,
+  and CI that smoke-tests the container.
+
+![The web page: an answer from Gemma 4 with checked citations, one citation's passage
+previewed, and the cited sources below with the question's words marked](docs/screenshot.png)
 
 ## Results: retrieval
 
@@ -110,11 +117,18 @@ flowchart LR
   passages that don't exist and answers that cite nothing.
 - **One client for every model.** Ollama, llama.cpp, vLLM, LM Studio, Groq, Cerebras and
   OpenRouter all serve the OpenAI-compatible chat API, so one small streaming client (httpx,
-  no vendor SDK) covers local and hosted open models. Reasoning models' `<think>` sections are
-  stripped from the stream.
-- **Degrade instead of failing.** If the model is unreachable, rate-limited or out of quota,
-  the service retries briefly, then answers extractively from the same passages and says so.
+  no vendor SDK) covers local and hosted open models. Reasoning sections that models write into
+  the answer (`<think>` from Qwen 3 and DeepSeek R1, `<thought>` from Gemma 4) are stripped
+  from the stream.
+- **Degrade instead of failing.** If the model is unreachable, rate-limited, out of quota or
+  too slow to start (free tiers sometimes queue a request for over a minute), the service
+  retries within a time budget, then answers extractively from the same passages and says so.
   Free API tiers run out; the demo keeps working.
+- **Cache finished answers.** Visitors of a demo ask the same questions again, starting with
+  the example questions. Complete model answers are kept in memory for an hour (keyed by the
+  normalised question, the search settings and the index version), so repeats are instant and
+  cost no LLM quota. Fallback and cut-off answers are not cached, and uploads or deletes empty
+  the cache.
 - **An embedded numpy vector store instead of embedded Qdrant.** Embedded Qdrant searches by
   brute force anyway, but importing and opening it cost about 230 MB of memory. A float32
   matrix and one matrix-vector product give the same exact results (verified on the
@@ -175,14 +189,15 @@ Interactive documentation is served at `/docs`.
 
 | Method and path | What it does |
 |---|---|
-| `POST /api/ask` | Answer a question with citations. `{"question": "...", "stream": true}` streams server-sent events: `sources`, then `token`s, then `done` with the checked answer. |
+| `POST /api/ask` | Answer a question with citations. `{"question": "...", "stream": true}` streams server-sent events: `sources`, then `token`s, then `done` with the checked answer (`cached` says whether it came from the answer cache). |
+| `POST /api/feedback` | Rate an answer: `{"question": "...", "vote": "up"}` or `"down"`. Counted in `/metrics` and logged with the question. |
 | `POST /api/search` | The best-matching passages for a query (`k`, `mode`: hybrid, dense or bm25). |
 | `GET /api/documents` | List indexed documents (`q`, `offset`, `limit`). |
 | `POST /api/documents` | Upload .txt, .md or .pdf files and index them. Needs `Authorization: Bearer <RAG_ADMIN_TOKEN>`. |
 | `DELETE /api/documents/{id}` | Remove a document. Needs the admin token. |
 | `GET /api/info` | Index size, model, limits. |
 | `GET /healthz`, `GET /readyz` | Liveness, and readiness (503 while the index is empty). |
-| `GET /metrics` | Prometheus metrics: requests, latency, answers by method, rate limiting. |
+| `GET /metrics` | Prometheus metrics: requests, latency, answers by method, cache hits, ratings, rate limiting. |
 
 ```bash
 curl -s localhost:8000/api/ask -H 'Content-Type: application/json' \
@@ -229,7 +244,10 @@ All settings are environment variables; [.env.example](.env.example) lists every
 | `RAG_LLM_API_KEY` | (empty) | API key, if the provider needs one |
 | `RAG_LLM_EXTRA` | `{}` | extra request fields as JSON, e.g. `{"reasoning_effort": "low"}` |
 | `RAG_LLM_MAX_RETRIES` | `2` | retries after a rate limit, server error or failed connection |
+| `RAG_LLM_START_TIMEOUT` | `0` | seconds, across retries, for the model to start answering before falling back to extraction (`0`: no limit) |
 | `RAG_ANSWER_PASSAGES` | `5` | passages an answer is written from |
+| `RAG_ANSWER_CACHE_SIZE` | `256` | finished answers kept in memory (`0` turns the cache off) |
+| `RAG_ANSWER_CACHE_TTL` | `3600` | seconds a cached answer is kept |
 | `RAG_ADMIN_TOKEN` | (empty) | enables uploading and deleting documents |
 | `RAG_RATE_LIMIT` | `20` | requests a minute per client (`0` turns limiting off) |
 | `RAG_GLOBAL_RATE_LIMIT` | `120` | requests a minute for all clients together |
@@ -259,6 +277,7 @@ src/rag_assistant/
   rerank.py           cross-encoder reranker
   llm.py              streaming client for OpenAI-compatible chat APIs
   answer.py           prompt, citation checking, extractive fallback, answer stream
+  cache.py            in-memory cache of finished answers
   service.py          the knowledge base behind the API: locking, uploads, deletes
   api.py              FastAPI app: endpoints, rate limits, security headers, metrics
   web/                the web page (plain HTML, CSS and JavaScript; no build step)

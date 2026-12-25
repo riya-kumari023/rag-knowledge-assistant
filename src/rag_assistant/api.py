@@ -19,7 +19,13 @@ from typing import Annotated, Any, Literal
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import (
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -54,6 +60,15 @@ class AskRequest(BaseModel):
     mode: Literal["bm25", "dense", "hybrid"] = "hybrid"
     rerank: bool = False
     stream: bool = Field(False, description="stream server-sent events instead of one JSON reply")
+
+
+class FeedbackRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    question: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
+    vote: Literal["up", "down"]
+    method: Literal["llm", "extractive", "none"] | None = None
+    model: str | None = Field(None, max_length=200)
 
 
 class _BodyTooLarge(Exception):
@@ -347,20 +362,24 @@ def create_app(settings: Settings | None = None, kb: KnowledgeBase | None = None
     )
     async def ask(body: AskRequest, kb: KB):
         check_rerank(body.rerank)
+
+        def count(answer: dict[str, Any]) -> None:
+            metrics.inc("rag_answers_total", "Answers by method.", method=answer["method"])
+            if answer.get("cached"):
+                metrics.inc("rag_answer_cache_hits_total", "Answers served from the cache.")
+
         if not body.stream:
             answer = await run_in_threadpool(
-                kb.answerer.answer, body.question, body.k, body.mode, body.rerank
+                kb.answer, body.question, body.k, body.mode, body.rerank
             )
-            metrics.inc("rag_answers_total", "Answers by method.", method=answer["method"])
+            count(answer)
             return answer
 
         def events() -> Iterator[str]:
             try:
-                for event in kb.answerer.stream(body.question, body.k, body.mode, body.rerank):
+                for event in kb.ask(body.question, body.k, body.mode, body.rerank):
                     if event["type"] == "done":
-                        metrics.inc(
-                            "rag_answers_total", "Answers by method.", method=event["method"]
-                        )
+                        count(event)
                     yield _sse(event)
             except Exception:
                 log.exception("answer stream failed")
@@ -371,6 +390,27 @@ def create_app(settings: Settings | None = None, kb: KnowledgeBase | None = None
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    @app.post(
+        "/api/feedback",
+        tags=["questions"],
+        summary="Rate an answer (counted in /metrics and logged with the question)",
+        status_code=204,
+        dependencies=[Depends(rate_limit)],
+    )
+    def feedback(body: FeedbackRequest) -> Response:
+        metrics.inc("rag_feedback_total", "Answer ratings from visitors.", vote=body.vote)
+        log.info(
+            "answer rated %s",
+            body.vote,
+            extra={
+                "vote": body.vote,
+                "question": body.question[:300],
+                "method": body.method,
+                "model": body.model,
+            },
+        )
+        return Response(status_code=204)
 
     # ---- documents ---------------------------------------------------------------------------
 

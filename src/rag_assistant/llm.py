@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import json
 import logging
+import queue
 import re
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 
 import httpx
 
@@ -175,6 +177,16 @@ def strip_reasoning(pieces: Iterable[str]) -> Iterator[str]:
     return stream
 
 
+class _Refused(NamedTuple):
+    """A non-200 reply to one request."""
+
+    error: LLMError
+    retry_after: str | None
+
+
+_END = object()
+
+
 class OpenAICompatibleLLM:
     """Streams chat completions from any server that speaks the OpenAI chat API."""
 
@@ -189,8 +201,10 @@ class OpenAICompatibleLLM:
         extra: dict[str, Any] | None = None,
         max_retries: int = 2,
         max_retry_wait: float = 10.0,
+        start_timeout: float | None = None,
         transport: httpx.BaseTransport | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self.name = model
         self.base_url = base_url.rstrip("/")
@@ -200,7 +214,12 @@ class OpenAICompatibleLLM:
         self.extra = dict(extra or {})
         self.max_retries = max_retries
         self.max_retry_wait = max_retry_wait
+        # Seconds, across retries, for the model to start answering; None waits as long as
+        # the retries take. Free hosted models sometimes hold a request for a minute or more.
+        self.start_timeout = start_timeout or None
+        self.timeout = timeout
         self._sleep = sleep
+        self._clock = clock
         headers = {"Accept": "text/event-stream"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -221,6 +240,34 @@ class OpenAICompatibleLLM:
                 pass
         return delay if delay <= self.max_retry_wait else None
 
+    def _too_slow(self) -> LLMError:
+        return LLMError(
+            f"the LLM did not start answering within {self.start_timeout:g} s",
+            retryable=True,
+            reason="it took too long to respond",
+        )
+
+    def _request(
+        self, body: dict[str, Any], timeout: Any, out: queue.Queue, cancel: threading.Event
+    ) -> None:
+        """One request, run in a worker thread. Puts the text pieces and then _END on `out`, or
+        a _Refused reply, or the exception that ended it."""
+        try:
+            with self._client.stream(
+                "POST", "/chat/completions", json=body, timeout=timeout
+            ) as response:
+                if response.status_code != 200:
+                    response.read()
+                    out.put(_Refused(_error_for(response), _retry_after(response)))
+                    return
+                for piece in iter_sse_deltas(response.iter_lines()):
+                    if cancel.is_set():
+                        return
+                    out.put(piece)
+            out.put(_END)
+        except Exception as exc:  # handed over to stream(), which decides what it means
+            out.put(exc)
+
     def stream(self, messages: Sequence[Message]) -> Iterator[str]:
         body = {
             "model": self.model,
@@ -230,38 +277,81 @@ class OpenAICompatibleLLM:
             "temperature": self.temperature,
             **self.extra,
         }
+        deadline = self._clock() + self.start_timeout if self.start_timeout else None
+
+        def can_wait(delay: float) -> bool:
+            return deadline is None or self._clock() + delay < deadline
+
         for attempt in range(self.max_retries + 1):
+            timeout = httpx.USE_CLIENT_DEFAULT
+            if deadline is not None:
+                remaining = deadline - self._clock()
+                if remaining <= 0:
+                    raise self._too_slow()
+                # The worker's own reads give up after this; the floor keeps an answer that has
+                # started from failing on a short pause between tokens.
+                read = max(min(self.timeout, remaining), 10.0)
+                timeout = httpx.Timeout(read, connect=min(10.0, read))
+
+            # The request runs in a worker thread, so the wait for the first piece ends at the
+            # deadline whatever the network does (a server can hold a request open for minutes).
+            # An abandoned request ends by itself at its read timeout.
+            out: queue.Queue = queue.Queue()
+            cancel = threading.Event()
+            threading.Thread(
+                target=self._request, args=(body, timeout, out, cancel), daemon=True
+            ).start()
             produced = False
             try:
-                with self._client.stream("POST", "/chat/completions", json=body) as response:
-                    if response.status_code != 200:
-                        response.read()
-                        error = _error_for(response)
-                        delay = self._retry_delay(attempt, _retry_after(response))
-                        if error.retryable and attempt < self.max_retries and delay is not None:
-                            log.warning("%s; retrying in %.1fs", error, delay)
-                            self._sleep(delay)
-                            continue
-                        raise error
-                    for piece in iter_sse_deltas(response.iter_lines()):
-                        produced = True
-                        yield piece
-                    return
-            except httpx.TransportError as exc:
+                while True:
+                    wait = None
+                    if deadline is not None and not produced:
+                        wait = max(deadline - self._clock(), 0.0)
+                    try:
+                        item = out.get(timeout=wait)
+                    except queue.Empty:
+                        raise self._too_slow() from None
+                    if item is _END:
+                        return
+                    if not isinstance(item, str):
+                        break
+                    produced = True
+                    yield item
+            finally:
+                cancel.set()
+
+            if isinstance(item, _Refused):
+                error = item.error
+                delay = self._retry_delay(attempt, item.retry_after)
+                if (
+                    error.retryable
+                    and attempt < self.max_retries
+                    and delay is not None
+                    and can_wait(delay)
+                ):
+                    log.warning("%s; retrying in %.1fs", error, delay)
+                    self._sleep(delay)
+                    continue
+                raise error
+            if isinstance(item, httpx.TransportError):
                 if produced:
                     raise LLMError(
-                        f"lost the connection to the LLM mid-answer: {exc}",
+                        f"lost the connection to the LLM mid-answer: {item}",
                         reason="the connection to it was lost",
-                    ) from exc
-                if attempt < self.max_retries:
-                    log.warning("could not reach the LLM (%s); retrying", exc)
+                    ) from item
+                slow = isinstance(item, httpx.TimeoutException)
+                if attempt < self.max_retries and can_wait(2.0**attempt):
+                    log.warning("could not reach the LLM (%r); retrying", item)
                     self._sleep(2.0**attempt)
                     continue
+                if slow and deadline is not None:
+                    raise self._too_slow() from item
                 raise LLMError(
-                    f"could not reach the LLM at {self.base_url}: {exc}",
+                    f"could not reach the LLM at {self.base_url}: {item!r}",
                     retryable=True,
-                    reason="it could not be reached",
-                ) from exc
+                    reason="it took too long to respond" if slow else "it could not be reached",
+                ) from item
+            raise item  # an LLMError from the stream itself, or an unexpected failure
 
     def close(self) -> None:
         self._client.close()
@@ -280,4 +370,5 @@ def from_settings(settings) -> OpenAICompatibleLLM | None:
         temperature=settings.llm_temperature,
         extra=settings.llm_extra,
         max_retries=settings.llm_max_retries,
+        start_timeout=settings.llm_start_timeout,
     )

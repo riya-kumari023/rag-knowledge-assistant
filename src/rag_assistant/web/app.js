@@ -2,7 +2,17 @@
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const state = { info: null, controller: null, docOffset: 0, docQuery: "" };
-const CITATION = /\[(\d{1,3}(?:\s*[,;]\s*\d{1,3})*)\]/g;
+// A citation such as "[2]" or "[1, 3]", the space before it and the punctuation after it.
+const CITED = /(\s?)\[(\d{1,3}(?:\s*[,;]\s*\d{1,3})*)\]([.,;:!?)]*)/g;
+const ARROW = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13M13 6l6 6-6 6"/></svg>';
+const STOPWORDS = new Set(
+  ("about above after again also among and any are been before being between both but can could " +
+    "did does doing down during each few for from further had has have having her here hers him his " +
+    "how into its itself just more most much not now off once only other our out over own same she " +
+    "should some such than that the their theirs them then there these they this those through too " +
+    "under until very was were what when where which while who whom why will with would you your")
+    .split(" "),
+);
 
 // ---- helpers ---------------------------------------------------------------------------------
 
@@ -28,17 +38,75 @@ async function errorMessage(response) {
   return `The server answered ${response.status} ${response.statusText}.`;
 }
 
+let toastTimer = 0;
+function toast(message) {
+  const box = $("#toast");
+  box.textContent = message;
+  box.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { box.hidden = true; }, 2200);
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // No clipboard API (an insecure page or an old browser): copy through a hidden text area.
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.className = "visually-hidden";
+    document.body.append(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return ok;
+  }
+}
+
+const SUFFIXES = ["ations", "ation", "ments", "ment", "ings", "ing", "ies", "es", "ed", "ly", "s"];
+
+/** A word without a common English ending, so "fractures" also marks "fracture". */
+function stem(word) {
+  for (const suffix of SUFFIXES) {
+    if (word.endsWith(suffix) && word.length - suffix.length >= 4) return word.slice(0, -suffix.length);
+  }
+  return word;
+}
+
+/** A regular expression for the meaningful words of a question, to mark them in passages. */
+function termPattern(question) {
+  const words = (question.toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{N}-]{2,}/gu) || [])
+    .filter((w) => !STOPWORDS.has(w))
+    .map(stem)
+    .map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const unique = [...new Set(words)].sort((a, b) => b.length - a.length);
+  return unique.length ? new RegExp(`(?<![\\p{L}\\p{N}])((?:${unique.join("|")})[\\p{L}\\p{N}]*)`, "giu") : null;
+}
+
+/** Escaped text with the words that match `pattern` wrapped in <mark>. */
+function highlight(text, pattern) {
+  if (!pattern) return escapeHtml(text);
+  return text
+    .split(pattern)
+    .map((part, i) => (i % 2 ? `<mark>${escapeHtml(part)}</mark>` : escapeHtml(part)))
+    .join("");
+}
+
 /** Escaped text with **bold**, lists and paragraphs, and [n] turned into source buttons. */
 function renderAnswer(text, sourceCount) {
   const inline = (line) =>
     escapeHtml(line)
       .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-      .replace(CITATION, (match, group) => {
+      .replace(CITED, (match, space, group, punctuation) => {
         const numbers = group.split(/[,;]/).map((n) => parseInt(n, 10));
         if (!numbers.every((n) => n >= 1 && n <= sourceCount)) return match;
-        return numbers
+        const chips = numbers
           .map((n) => `<button type="button" class="cite" data-n="${n}" aria-label="Source ${n}">${n}</button>`)
           .join("");
+        // Keep the chips on the line of the word before them, with the punctuation after them.
+        return `<span class="cite-group">${space ? "&nbsp;" : ""}${chips}${punctuation}</span>`;
       });
 
   const blocks = text.trim().split(/\n\s*\n/);
@@ -79,6 +147,26 @@ async function readEvents(response, onEvent) {
   }
 }
 
+// ---- theme -----------------------------------------------------------------------------------
+
+function currentTheme() {
+  const chosen = document.documentElement.dataset.theme;
+  if (chosen) return chosen;
+  return matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+function updateThemeButton() {
+  const next = currentTheme() === "dark" ? "light" : "dark";
+  $("#theme-toggle").setAttribute("aria-label", `Switch to ${next} theme`);
+}
+
+function toggleTheme() {
+  const next = currentTheme() === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem("rag-theme", next); } catch { /* storage blocked */ }
+  updateThemeButton();
+}
+
 // ---- server info -----------------------------------------------------------------------------
 
 async function loadInfo() {
@@ -90,10 +178,15 @@ async function loadInfo() {
     state.info = info;
     $("#corpus-name").textContent = info.corpus;
     document.title = `Ask ${info.corpus} · Knowledge Assistant`;
-    const how = info.answers.method === "llm" ? `answers by ${info.answers.model}` : "extractive answers";
+    const how = info.answers.method === "llm" ? info.answers.model : "extractive answers";
     status.textContent = `${formatNumber(info.index.documents)} documents · ${how}`;
     status.title = `${formatNumber(info.index.chunks)} passages, embedded with ${info.index.dense_model}`;
     status.className = "status ok";
+    $("#how-embedder").textContent = info.index.dense_model;
+    $("#how-answer").innerHTML =
+      info.answers.method === "llm"
+        ? `<code>${escapeHtml(info.answers.model)}</code> writes the answer from the top ${info.answers.passages} passages only.`
+        : "The answer is made of the passage sentences that best match the question.";
     $("#manage-open").hidden = !info.uploads_enabled;
     $("#upload-limits").textContent =
       `.txt, .md and .pdf files, up to ${info.limits.upload_mb} MB each and ${info.limits.files_per_upload} at a time.`;
@@ -107,18 +200,19 @@ async function loadInfo() {
 
 function renderExamples(examples) {
   const box = $("#examples");
-  box.querySelectorAll(".example").forEach((el) => el.remove());
+  const grid = $(".example-grid", box);
+  grid.replaceChildren();
   if (!examples?.length) { box.hidden = true; return; }
   for (const question of examples) {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "example";
-    button.textContent = question;
+    button.innerHTML = `<span>${escapeHtml(question)}</span>${ARROW}`;
     button.addEventListener("click", () => {
       $("#question").value = question;
       ask();
     });
-    box.append(button);
+    grid.append(button);
   }
   box.hidden = false;
 }
@@ -127,22 +221,35 @@ function renderExamples(examples) {
 
 function newTurn(question) {
   const turn = $("#turn-template").content.firstElementChild.cloneNode(true);
+  turn.dataset.question = question;
+  turn.classList.add("busy");
   $(".turn-question", turn).textContent = question;
+  setStep(turn, "search", "active");
   const text = $(".answer-text", turn);
-  text.innerHTML = '<p class="thinking">Searching the documents…</p>';
-  text.classList.add("pending");
+  text.innerHTML = '<div class="skeleton" aria-label="Loading"><span></span><span></span><span></span></div>';
   $("#turns").prepend(turn);
+  document.body.classList.add("has-turns");
   return turn;
 }
 
-function renderSources(turn, sources, cited = new Set()) {
+function setStep(turn, name, status, detail = "") {
+  const step = $(`.step[data-step="${name}"]`, turn);
+  step.className = `step ${status}`;
+  const label = name === "search" ? "Searching the passages" : "Writing the answer";
+  const doneLabel = name === "search" ? "Found the passages" : "Answer written";
+  step.textContent = status === "done" ? `${doneLabel}${detail ? ` · ${detail}` : ""}` : label;
+}
+
+function renderSources(turn, sources, cited = null) {
+  turn.sources = sources;
+  const pattern = termPattern(turn.dataset.question);
   const list = $(".source-list", turn);
   list.replaceChildren();
   for (const source of sources) {
     const item = document.createElement("li");
     item.className = "source";
     item.dataset.n = source.number;
-    if (cited.size) item.classList.add(cited.has(source.number) ? "cited" : "uncited");
+    if (cited) item.classList.add(cited.has(source.number) ? "cited" : "uncited");
 
     const number = document.createElement("span");
     number.className = "source-number";
@@ -160,7 +267,7 @@ function renderSources(turn, sources, cited = new Set()) {
 
     const text = document.createElement("div");
     text.className = "source-text";
-    text.textContent = source.text;
+    text.innerHTML = highlight(source.text, pattern);
 
     const toggle = document.createElement("button");
     toggle.type = "button";
@@ -174,7 +281,21 @@ function renderSources(turn, sources, cited = new Set()) {
     item.append(number, title, meta, text, toggle);
     list.append(item);
   }
-  $(".sources", turn).hidden = sources.length === 0;
+
+  const section = $(".sources", turn);
+  section.hidden = sources.length === 0;
+  const citedCount = cited ? sources.filter((s) => cited.has(s.number)).length : 0;
+  const hiddenCount = sources.length - citedCount;
+  $(".source-count", turn).textContent = cited && citedCount
+    ? `· ${citedCount} cited of ${sources.length}`
+    : `· ${sources.length}`;
+  // Once the answer is in, passages it did not cite fold away behind a button.
+  const more = $(".more-sources", turn);
+  const fold = Boolean(cited && citedCount && hiddenCount);
+  section.classList.toggle("collapsed", fold);
+  more.hidden = !fold;
+  more.textContent = `Show ${hiddenCount} more passage${hiddenCount === 1 ? "" : "s"} (not cited)`;
+  more.onclick = () => { section.classList.remove("collapsed"); more.hidden = true; };
 }
 
 function showWarnings(turn, warnings, kind = "warning") {
@@ -187,9 +308,36 @@ function showWarnings(turn, warnings, kind = "warning") {
   }
 }
 
+function renderMeta(turn, data) {
+  const parts = [];
+  if (data.method === "llm") parts.push(`<span class="badge"><code>${escapeHtml(data.model)}</code></span>`);
+  else if (data.method === "extractive") parts.push('<span class="badge">Extracted from the passages</span>');
+  else parts.push('<span class="badge">No results</span>');
+
+  const total = data.sources.length;
+  if (total) {
+    parts.push(
+      data.citations.length
+        ? `<span class="badge ok">Cites ${data.citations.length} of ${total} passages</span>`
+        : '<span class="badge warn">Cites no passage</span>',
+    );
+  }
+  if (data.cached) {
+    parts.push('<span class="badge fast">Answered from cache</span>');
+  } else {
+    const t = data.timings_ms;
+    const timings = [];
+    if (t.retrieval != null) timings.push(`search ${formatMs(t.retrieval)}`);
+    if (t.first_token != null) timings.push(`first words ${formatMs(t.first_token)}`);
+    if (t.total != null) timings.push(`total ${formatMs(t.total)}`);
+    if (timings.length) parts.push(`<span>${escapeHtml(timings.join(" · "))}</span>`);
+  }
+  $(".answer-meta", turn).innerHTML = parts.join("");
+}
+
 function setBusy(busy) {
   const button = $("#ask-button");
-  button.textContent = busy ? "Stop" : "Ask";
+  $(".label", button).textContent = busy ? "Stop" : "Ask";
   button.classList.toggle("stop", busy);
 }
 
@@ -202,9 +350,11 @@ async function ask() {
   history.replaceState(null, "", `?q=${encodeURIComponent(question)}`);
   const turn = newTurn(question);
   const textBox = $(".answer-text", turn);
+  const started = performance.now();
   let text = "";
   let sourceCount = 0;
   let frame = 0;
+  let waitTimer = 0;
   const paint = () => {
     frame = 0;
     textBox.innerHTML = renderAnswer(text, sourceCount);
@@ -225,62 +375,162 @@ async function ask() {
       if (type === "sources") {
         sourceCount = data.sources.length;
         renderSources(turn, data.sources);
-        textBox.innerHTML = sourceCount ? '<p class="thinking">Writing the answer…</p>' : "";
+        setStep(turn, "search", "done", `${sourceCount} in ${formatMs(performance.now() - started)}`);
+        if (sourceCount && data.method !== "none") {
+          setStep(turn, "write", "active");
+          // Free hosted models can be slow to start: show how long the wait has been.
+          const writeStart = performance.now();
+          waitTimer = setInterval(() => {
+            const seconds = Math.round((performance.now() - writeStart) / 1000);
+            if (seconds >= 3) $('.step[data-step="write"]', turn).textContent = `Writing the answer · ${seconds} s`;
+          }, 1000);
+        }
       } else if (type === "token") {
+        clearInterval(waitTimer);
+        if (!text) textBox.classList.add("pending");
         text += data.text;
         if (!frame) frame = requestAnimationFrame(paint);
       } else if (type === "done") {
         if (frame) cancelAnimationFrame(frame);
         text = data.answer;
         paint();
-        textBox.classList.remove("pending");
+        turn.answer = data;
+        $(".progress", turn).hidden = true;
         renderSources(turn, data.sources, new Set(data.citations));
         showWarnings(turn, data.warnings);
-        const label = data.method === "llm" ? data.model : data.method === "extractive" ? "extractive" : "no results";
-        const timings = [];
-        if (data.timings_ms.retrieval != null) timings.push(`search ${formatMs(data.timings_ms.retrieval)}`);
-        if (data.timings_ms.generation != null) timings.push(`answer ${formatMs(data.timings_ms.generation)}`);
-        $(".answer-meta", turn).innerHTML =
-          `<span class="badge">${escapeHtml(label)}</span>${escapeHtml(timings.join(" · "))}`;
+        renderMeta(turn, data);
+        $(".feedback", turn).hidden = data.method === "none";
       } else if (type === "error") {
         throw new Error(data.detail);
       }
     });
   } catch (error) {
-    textBox.classList.remove("pending");
+    $(".progress", turn).hidden = true;
     if (error.name === "AbortError") {
       showWarnings(turn, ["Stopped."], "notice");
     } else {
-      if (!text) textBox.replaceChildren();
       showWarnings(turn, [error.message || "Something went wrong."], "error");
     }
+    if (!text) textBox.replaceChildren();
   } finally {
+    clearInterval(waitTimer);
     textBox.classList.remove("pending");
+    turn.classList.remove("busy");
     state.controller = null;
     setBusy(false);
   }
 }
 
-// Citations: hover links a citation to its source; click scrolls to it and opens it.
-document.addEventListener("click", (event) => {
-  const cite = event.target.closest(".cite");
-  if (!cite) return;
-  const source = cite.closest(".turn")?.querySelector(`.source[data-n="${cite.dataset.n}"]`);
-  if (!source) return;
-  source.classList.add("open", "flash");
-  source.querySelector(".source-toggle").textContent = "Show less";
-  source.scrollIntoView({ behavior: "smooth", block: "nearest" });
-  setTimeout(() => source.classList.remove("flash"), 1400);
+// ---- answer actions --------------------------------------------------------------------------
+
+function answerAsText(turn) {
+  const data = turn.answer;
+  const lines = [turn.dataset.question, "", data.answer];
+  const cited = data.sources.filter((s) => data.citations.includes(s.number));
+  if (cited.length) {
+    lines.push("", "Sources:");
+    for (const s of cited) lines.push(`[${s.number}] ${s.title || s.doc_id} (${s.source || s.doc_id})`);
+  }
+  return lines.join("\n");
+}
+
+async function sendFeedback(turn, vote) {
+  const box = $(".feedback", turn);
+  box.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+  try {
+    const response = await fetch("/api/feedback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        question: turn.dataset.question,
+        vote,
+        method: turn.answer?.method,
+        model: turn.answer?.model ?? null,
+      }),
+    });
+    if (!response.ok) throw new Error(await errorMessage(response));
+    box.innerHTML = '<span class="feedback-label">Thanks for the feedback.</span>';
+  } catch (error) {
+    box.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+    toast(error.message || "Could not send the feedback.");
+  }
+}
+
+document.addEventListener("click", async (event) => {
+  const turn = event.target.closest(".turn");
+  if (!turn) return;
+
+  const action = event.target.closest("[data-action]")?.dataset.action;
+  if (action === "copy" && turn.answer) {
+    toast((await copyText(answerAsText(turn))) ? "Answer copied." : "Could not copy the answer.");
+  } else if (action === "share") {
+    const url = `${location.origin}/?q=${encodeURIComponent(turn.dataset.question)}`;
+    toast((await copyText(url)) ? "Link copied." : "Could not copy the link.");
+  } else if (action === "retry" && !state.controller) {
+    $("#question").value = turn.dataset.question;
+    ask();
+  }
+
+  const vote = event.target.closest("[data-vote]")?.dataset.vote;
+  if (vote) sendFeedback(turn, vote);
+
+  // A citation scrolls to its source and opens it.
+  const cite = event.target.closest("button.cite");
+  if (cite) {
+    hidePreview();
+    const source = turn.querySelector(`.source[data-n="${cite.dataset.n}"]`);
+    if (!source) return;
+    $(".sources", turn).classList.remove("collapsed");
+    $(".more-sources", turn).hidden = true;
+    source.classList.add("open", "flash");
+    source.querySelector(".source-toggle").textContent = "Show less";
+    source.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    setTimeout(() => source.classList.remove("flash"), 1400);
+  }
 });
 
-for (const kind of ["mouseover", "mouseout"]) {
-  document.addEventListener(kind, (event) => {
-    const cite = event.target.closest?.(".cite");
-    if (!cite) return;
-    const source = cite.closest(".turn")?.querySelector(`.source[data-n="${cite.dataset.n}"]`);
-    source?.classList.toggle("linked", kind === "mouseover");
-  });
+// ---- citation preview ------------------------------------------------------------------------
+
+function showPreview(cite) {
+  const turn = cite.closest(".turn");
+  const source = turn?.sources?.find((s) => String(s.number) === cite.dataset.n);
+  if (!source) return;
+  turn.querySelector(`.source[data-n="${source.number}"]`)?.classList.add("linked");
+  const pop = $("#cite-pop");
+  const snippet = source.text.length > 280 ? `${source.text.slice(0, 280).trimEnd()}…` : source.text;
+  pop.innerHTML =
+    `<strong>[${source.number}] ${escapeHtml(source.title || source.doc_id)}</strong>` +
+    `<span class="pop-meta">${escapeHtml(source.source || source.doc_id)}</span>` +
+    `<span class="pop-text">${highlight(snippet, termPattern(turn.dataset.question))}</span>`;
+  pop.hidden = false;
+  const rect = cite.getBoundingClientRect();
+  const width = pop.offsetWidth;
+  const left = Math.min(Math.max(8, rect.left + rect.width / 2 - width / 2), innerWidth - width - 8);
+  const below = rect.bottom + 8 + pop.offsetHeight < innerHeight;
+  const top = below ? rect.bottom + 8 : rect.top - pop.offsetHeight - 8;
+  pop.style.left = `${left + scrollX}px`;
+  pop.style.top = `${top + scrollY}px`;
 }
+
+function hidePreview() {
+  $("#cite-pop").hidden = true;
+  document.querySelectorAll(".source.linked").forEach((s) => s.classList.remove("linked"));
+}
+
+document.addEventListener("mouseover", (event) => {
+  const cite = event.target.closest?.("button.cite");
+  if (cite) showPreview(cite);
+});
+document.addEventListener("mouseout", (event) => {
+  if (event.target.closest?.("button.cite")) hidePreview();
+});
+document.addEventListener("focusin", (event) => {
+  if (event.target.matches?.("button.cite")) showPreview(event.target);
+});
+document.addEventListener("focusout", (event) => {
+  if (event.target.matches?.("button.cite")) hidePreview();
+});
+addEventListener("scroll", hidePreview, { passive: true });
 
 // ---- document management ----------------------------------------------------------------------
 
@@ -367,14 +617,34 @@ async function uploadFiles(event) {
 
 // ---- wiring ----------------------------------------------------------------------------------
 
+function growQuestionBox() {
+  const box = $("#question");
+  box.style.height = "auto";
+  box.style.height = `${Math.min(box.scrollHeight + 2, 224)}px`;
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   $("#ask-form").addEventListener("submit", (event) => { event.preventDefault(); ask(); });
-  $("#question").addEventListener("keydown", (event) => {
+  const question = $("#question");
+  question.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       if (!state.controller) ask();
     }
   });
+  question.addEventListener("input", growQuestionBox);
+
+  // "/" jumps to the question box from anywhere on the page.
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.target.closest("input, textarea, select, [contenteditable]")) return;
+    event.preventDefault();
+    question.focus();
+  });
+
+  updateThemeButton();
+  $("#theme-toggle").addEventListener("click", toggleTheme);
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", updateThemeButton);
 
   const dialog = $("#manage");
   $("#token").value = sessionStorage.getItem("rag-admin-token") || "";
@@ -390,9 +660,10 @@ document.addEventListener("DOMContentLoaded", () => {
   loadInfo();
   const shared = new URLSearchParams(location.search).get("q");
   if (shared) {
-    $("#question").value = shared.slice(0, 1000);
+    question.value = shared.slice(0, 1000);
+    growQuestionBox();
     ask();
   } else {
-    $("#question").focus();
+    question.focus();
   }
 });

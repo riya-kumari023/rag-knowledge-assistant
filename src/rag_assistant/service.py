@@ -7,13 +7,15 @@ import logging
 import re
 import tempfile
 import threading
-from collections.abc import Sequence
+import time
+from collections.abc import Iterator, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from . import llm as llm_module
 from .answer import Answerer
+from .cache import AnswerCache, normalise_question
 from .chunking import chunk_documents
 from .config import Settings
 from .documents import SUPPORTED_SUFFIXES, Document, load_file
@@ -75,6 +77,9 @@ class KnowledgeBase:
         # Only one change (upload or delete) runs at a time.
         self._write_lock = threading.Lock()
         self._reranker = reranker
+        # Changes with every upload or delete, so cached answers from older documents expire.
+        self.version = 0
+        self.cache = AnswerCache(settings.answer_cache_size, settings.answer_cache_ttl)
 
         self.index.ensure_collection()
         chunks = list(self.index.iter_chunks())
@@ -134,6 +139,49 @@ class KnowledgeBase:
         with self._lock:
             return self.retriever.search(query, k=k, mode=mode, rerank=rerank)
 
+    def ask(
+        self, question: str, k: int | None = None, mode: str = "hybrid", rerank: bool = False
+    ) -> Iterator[dict[str, Any]]:
+        """Answer events as Answerer.stream yields them, from the cache when the same question
+        was answered recently. The "done" event says whether it came from the cache."""
+        k = k or self.answerer.passages
+        key = (normalise_question(question), k, mode, rerank, self.version)
+        start = time.perf_counter()
+        cached = self.cache.get(key)
+        if cached is not None:
+            cached.update(
+                question=question,
+                cached=True,
+                timings_ms={"total": round((time.perf_counter() - start) * 1000, 1)},
+            )
+            yield {
+                "type": "sources",
+                "method": cached["method"],
+                "model": cached["model"],
+                "sources": cached["sources"],
+            }
+            yield {"type": "token", "text": cached["answer"]}
+            yield cached
+            return
+        for event in self.answerer.stream(question, k=k, mode=mode, rerank=rerank):
+            if event["type"] == "done":
+                event = {**event, "cached": False}
+                # Only complete model answers: an extractive fallback (the model was down or
+                # out of quota) or a cut-off answer should be retried, not remembered.
+                if event["method"] == "llm" and not event["warnings"]:
+                    self.cache.put(key, event)
+            yield event
+
+    def answer(
+        self, question: str, k: int | None = None, mode: str = "hybrid", rerank: bool = False
+    ) -> dict[str, Any]:
+        """The final answer of ask() (its "done" event, minus the type)."""
+        final: dict[str, Any] = {}
+        for event in self.ask(question, k=k, mode=mode, rerank=rerank):
+            if event["type"] == "done":
+                final = {key: value for key, value in event.items() if key != "type"}
+        return final
+
     def stats(self) -> dict[str, Any]:
         with self._lock:
             documents = len(self._documents)
@@ -187,6 +235,7 @@ class KnowledgeBase:
                     self._documents.pop(doc.id, None)
                 self._documents.update(self._summarise(chunks))
                 self._write_meta()
+                self._changed()
         added = self._summarise(chunks)
         return [added[d.id] for d in docs if d.id in added]
 
@@ -198,7 +247,12 @@ class KnowledgeBase:
             self.index.rebuild_lexical()
             del self._documents[doc_id]
             self._write_meta()
+            self._changed()
             return True
+
+    def _changed(self) -> None:
+        self.version += 1
+        self.cache.clear()
 
     def _write_meta(self) -> None:
         meta = read_meta(self.settings.index_dir)

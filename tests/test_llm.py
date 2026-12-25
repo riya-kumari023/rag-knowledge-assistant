@@ -202,3 +202,118 @@ def test_a_short_retry_delay_in_the_body_is_waited_for():
     llm, sleeps = make_llm(lambda request: responses.pop(0))
     assert "".join(llm.stream([])) == "ok"
     assert sleeps == [2.0]
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def test_the_start_timeout_stops_retrying_a_busy_model():
+    clock = FakeClock()
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock.sleep(seconds)
+
+    def handler(request):
+        return httpx.Response(503, json={"error": {"message": "high demand"}})
+
+    llm = OpenAICompatibleLLM(
+        "http://llm.test/v1",
+        "test-model",
+        transport=httpx.MockTransport(handler),
+        max_retries=10,
+        start_timeout=5,
+        sleep=sleep,
+        clock=clock,
+    )
+    with pytest.raises(LLMError) as info:
+        list(llm.stream([]))
+    # Waits of 1 s and 2 s fit in the 5 s budget; the next 4 s wait would not.
+    assert sleeps == [1.0, 2.0] and info.value.status == 503
+
+
+def test_a_model_that_never_starts_answering_times_out():
+    clock = FakeClock()
+
+    def handler(request):
+        clock.now += 2  # the request hangs until its read timeout
+        raise httpx.ReadTimeout("no answer", request=request)
+
+    llm = OpenAICompatibleLLM(
+        "http://llm.test/v1",
+        "test-model",
+        transport=httpx.MockTransport(handler),
+        max_retries=5,
+        start_timeout=3,
+        sleep=clock.sleep,
+        clock=clock,
+    )
+    with pytest.raises(LLMError) as info:
+        list(llm.stream([]))
+    assert info.value.reason == "it took too long to respond"
+
+
+@pytest.mark.parametrize("start_timeout, expected_read", [(30, 30.0), (3, 10.0), (None, 60.0)])
+def test_each_request_waits_only_as_long_as_the_budget_allows(start_timeout, expected_read):
+    seen = {}
+
+    def handler(request):
+        seen.update(request.extensions["timeout"])
+        return httpx.Response(200, content=sse_body("ok"))
+
+    llm, _ = make_llm(handler, timeout=60, start_timeout=start_timeout)
+    assert "".join(llm.stream([])) == "ok"
+    assert seen["read"] == pytest.approx(expected_read, abs=0.1)
+
+
+def test_start_timeout_comes_from_settings(monkeypatch):
+    monkeypatch.setenv("RAG_LLM_BASE_URL", "http://llm.test/v1")
+    monkeypatch.setenv("RAG_LLM_MODEL", "test-model")
+    monkeypatch.setenv("RAG_LLM_START_TIMEOUT", "20")
+    llm = from_settings(Settings())
+    assert llm is not None and llm.start_timeout == 20
+    llm.close()
+    monkeypatch.setenv("RAG_LLM_START_TIMEOUT", "-1")
+    with pytest.raises(ValueError, match="RAG_LLM_START_TIMEOUT"):
+        Settings().validate()
+
+
+def test_the_start_timeout_holds_even_when_the_server_keeps_the_request_open():
+    import time
+
+    def handler(request):
+        time.sleep(2)  # e.g. a server that holds the request while sending keep-alive bytes
+        return httpx.Response(200, content=sse_body("too late"))
+
+    llm = OpenAICompatibleLLM(
+        "http://llm.test/v1",
+        "test-model",
+        transport=httpx.MockTransport(handler),
+        start_timeout=0.3,
+    )
+    started = time.monotonic()
+    with pytest.raises(LLMError) as info:
+        list(llm.stream([]))
+    assert time.monotonic() - started < 1.5
+    assert info.value.reason == "it took too long to respond"
+
+
+def test_an_error_event_mid_answer_is_raised_after_the_text_before_it():
+    body = (
+        sse_body("Half an answer", done=False) + b'data: {"error": {"message": "overloaded"}}\n\n'
+    )
+    llm, _ = make_llm(lambda request: httpx.Response(200, content=body))
+    pieces = []
+    with pytest.raises(LLMError, match="overloaded"):
+        for piece in llm.stream([]):
+            pieces.append(piece)
+    assert pieces == ["Half an answer"]
