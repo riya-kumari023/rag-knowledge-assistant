@@ -70,7 +70,7 @@ def _env_list(name: str, separator: str = ",") -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class Settings:
-    # --- retrieval -------------------------------------------------------------------------
+    # Retrieval
     index_dir: Path = field(default_factory=lambda: Path(_env("RAG_INDEX_DIR", "storage/index")))
     model_cache_dir: Path = field(
         default_factory=lambda: Path(_env("RAG_MODEL_CACHE", "storage/models"))
@@ -91,7 +91,7 @@ class Settings:
         default_factory=lambda: _env_int("RAG_EMBED_THREADS", 0) or None
     )
 
-    # --- answer generation (any OpenAI-compatible chat API: Ollama, Groq, vLLM, ...) -------
+    # Answers: any OpenAI-compatible chat API (Ollama, Groq, vLLM, the Gemini API...)
     # Empty base URL means no language model: answers are extracted from the passages.
     llm_base_url: str | None = field(default_factory=lambda: _env_optional("RAG_LLM_BASE_URL"))
     llm_model: str | None = field(default_factory=lambda: _env_optional("RAG_LLM_MODEL"))
@@ -116,7 +116,7 @@ class Settings:
         default_factory=lambda: _env_float("RAG_ANSWER_CACHE_TTL", 3600.0)
     )
 
-    # --- web service -------------------------------------------------------------------------
+    # Web service
     # Uploading and deleting documents needs this token; unset, those endpoints are disabled.
     admin_token: str | None = field(default_factory=lambda: _env_optional("RAG_ADMIN_TOKEN"))
     rate_limit_per_minute: int = field(default_factory=lambda: _env_int("RAG_RATE_LIMIT", 20))

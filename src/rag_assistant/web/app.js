@@ -2,9 +2,10 @@
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const state = { info: null, controller: null, docOffset: 0, docQuery: "" };
-// A citation such as "[2]" or "[1, 3]", the space before it and the punctuation after it.
+
+// "[2]" or "[1, 3]" in an answer, with the space before it and any punctuation after it.
 const CITED = /(\s?)\[(\d{1,3}(?:\s*[,;]\s*\d{1,3})*)\]([.,;:!?)]*)/g;
-const ARROW = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13M13 6l6 6-6 6"/></svg>';
+
 const STOPWORDS = new Set(
   ("about above after again also among and any are been before being between both but can could " +
     "did does doing down during each few for from further had has have having her here hers him his " +
@@ -13,20 +14,15 @@ const STOPWORDS = new Set(
     "under until very was were what when where which while who whom why will with would you your")
     .split(" "),
 );
-
-// ---- helpers ---------------------------------------------------------------------------------
+const SUFFIXES = ["ations", "ation", "ments", "ment", "ings", "ing", "ies", "es", "ed", "ly", "s"];
 
 function escapeHtml(text) {
   return text.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 }
 
-function formatNumber(n) {
-  return new Intl.NumberFormat().format(n);
-}
-
-function formatMs(ms) {
-  return ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms)} ms`;
-}
+const formatNumber = (n) => new Intl.NumberFormat().format(n);
+const formatMs = (ms) => (ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms)} ms`);
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 async function errorMessage(response) {
   try {
@@ -44,7 +40,7 @@ function toast(message) {
   box.textContent = message;
   box.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { box.hidden = true; }, 2200);
+  toastTimer = setTimeout(() => { box.hidden = true; }, 2400);
 }
 
 async function copyText(text) {
@@ -52,7 +48,7 @@ async function copyText(text) {
     await navigator.clipboard.writeText(text);
     return true;
   } catch {
-    // No clipboard API (an insecure page or an old browser): copy through a hidden text area.
+    // No clipboard API on plain http or in old browsers.
     const area = document.createElement("textarea");
     area.value = text;
     area.setAttribute("readonly", "");
@@ -65,9 +61,20 @@ async function copyText(text) {
   }
 }
 
-const SUFFIXES = ["ations", "ation", "ments", "ment", "ings", "ing", "ies", "es", "ed", "ly", "s"];
+// Shows "Copied" on the button for a moment instead of a popup.
+function confirmOn(button, text) {
+  const label = button.dataset.label || button.textContent;
+  button.dataset.label = label;
+  button.textContent = text;
+  button.classList.add("confirmed");
+  clearTimeout(button.resetTimer);
+  button.resetTimer = setTimeout(() => {
+    button.textContent = label;
+    button.classList.remove("confirmed");
+  }, 1600);
+}
 
-/** A word without a common English ending, so "fractures" also marks "fracture". */
+// Crude, but good enough to mark "fracture" when the question says "fractures".
 function stem(word) {
   for (const suffix of SUFFIXES) {
     if (word.endsWith(suffix) && word.length - suffix.length >= 4) return word.slice(0, -suffix.length);
@@ -75,7 +82,6 @@ function stem(word) {
   return word;
 }
 
-/** A regular expression for the meaningful words of a question, to mark them in passages. */
 function termPattern(question) {
   const words = (question.toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{N}-]{2,}/gu) || [])
     .filter((w) => !STOPWORDS.has(w))
@@ -85,7 +91,6 @@ function termPattern(question) {
   return unique.length ? new RegExp(`(?<![\\p{L}\\p{N}])((?:${unique.join("|")})[\\p{L}\\p{N}]*)`, "giu") : null;
 }
 
-/** Escaped text with the words that match `pattern` wrapped in <mark>. */
 function highlight(text, pattern) {
   if (!pattern) return escapeHtml(text);
   return text
@@ -94,7 +99,8 @@ function highlight(text, pattern) {
     .join("");
 }
 
-/** Escaped text with **bold**, lists and paragraphs, and [n] turned into source buttons. */
+// The model writes plain text with the odd **bold** or list. Citations become footnote numbers
+// that sit against the word before them, so they never wrap onto a line of their own.
 function renderAnswer(text, sourceCount) {
   const inline = (line) =>
     escapeHtml(line)
@@ -102,28 +108,29 @@ function renderAnswer(text, sourceCount) {
       .replace(CITED, (match, space, group, punctuation) => {
         const numbers = group.split(/[,;]/).map((n) => parseInt(n, 10));
         if (!numbers.every((n) => n >= 1 && n <= sourceCount)) return match;
-        const chips = numbers
-          .map((n) => `<button type="button" class="cite" data-n="${n}" aria-label="Source ${n}">${n}</button>`)
-          .join("");
-        // Keep the chips on the line of the word before them, with the punctuation after them.
-        return `<span class="cite-group">${space ? "&nbsp;" : ""}${chips}${punctuation}</span>`;
-      });
+        const links = numbers
+          .map((n) => `<a href="#" class="cite" data-n="${n}" aria-label="Passage ${n}">${n}</a>`)
+          .join(",");
+        return `<span class="cite-group"><sup>${links}</sup>${punctuation}</span>`;
+      })
+      // "[1][3]" would otherwise read as 13.
+      .replaceAll('</sup></span><span class="cite-group"><sup>', ",");
 
-  const blocks = text.trim().split(/\n\s*\n/);
-  return blocks
+  return text
+    .trim()
+    .split(/\n\s*\n/)
     .map((block) => {
       const lines = block.split("\n").filter((l) => l.trim());
-      if (lines.length && lines.every((l) => /^\s*([-*•]|\d+[.)])\s+/.test(l))) {
-        const ordered = /^\s*\d/.test(lines[0]);
-        const items = lines.map((l) => `<li>${inline(l.replace(/^\s*([-*•]|\d+[.)])\s+/, ""))}</li>`).join("");
-        return ordered ? `<ol>${items}</ol>` : `<ul>${items}</ul>`;
+      const bullet = /^\s*([-*•]|\d+[.)])\s+/;
+      if (lines.length && lines.every((l) => bullet.test(l))) {
+        const items = lines.map((l) => `<li>${inline(l.replace(bullet, ""))}</li>`).join("");
+        return /^\s*\d/.test(lines[0]) ? `<ol>${items}</ol>` : `<ul>${items}</ul>`;
       }
       return `<p>${lines.map(inline).join("<br>")}</p>`;
     })
     .join("");
 }
 
-/** Read a server-sent-events body, calling onEvent(type, data) for each event. */
 async function readEvents(response, onEvent) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -147,12 +154,9 @@ async function readEvents(response, onEvent) {
   }
 }
 
-// ---- theme -----------------------------------------------------------------------------------
-
 function currentTheme() {
-  const chosen = document.documentElement.dataset.theme;
-  if (chosen) return chosen;
-  return matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  return document.documentElement.dataset.theme
+    || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
 }
 
 function updateThemeButton() {
@@ -167,8 +171,6 @@ function toggleTheme() {
   updateThemeButton();
 }
 
-// ---- server info -----------------------------------------------------------------------------
-
 async function loadInfo() {
   const status = $("#status");
   try {
@@ -176,23 +178,24 @@ async function loadInfo() {
     if (!response.ok) throw new Error(await errorMessage(response));
     const info = await response.json();
     state.info = info;
+    const usesModel = info.answers.method === "llm";
+
     $("#corpus-name").textContent = info.corpus;
     document.title = `Ask ${info.corpus} · Knowledge Assistant`;
-    const how = info.answers.method === "llm" ? info.answers.model : "extractive answers";
-    status.textContent = `${formatNumber(info.index.documents)} documents · ${how}`;
+    status.textContent = `${formatNumber(info.index.documents)} documents · ${usesModel ? info.answers.model : "no model"}`;
     status.title = `${formatNumber(info.index.chunks)} passages, embedded with ${info.index.dense_model}`;
     status.className = "status ok";
+
     $("#how-embedder").textContent = info.index.dense_model;
-    $("#how-answer").innerHTML =
-      info.answers.method === "llm"
-        ? `<code>${escapeHtml(info.answers.model)}</code> writes the answer from the top ${info.answers.passages} passages only.`
-        : "The answer is made of the passage sentences that best match the question.";
+    $("#how-answer").textContent = usesModel
+      ? `${info.answers.model} then writes the answer from the top ${info.answers.passages} passages and nothing else.`
+      : "The answer is then put together from the passage sentences that best match the question.";
     $("#manage-open").hidden = !info.uploads_enabled;
     $("#upload-limits").textContent =
       `.txt, .md and .pdf files, up to ${info.limits.upload_mb} MB each and ${info.limits.files_per_upload} at a time.`;
     renderExamples(info.examples);
   } catch (error) {
-    status.textContent = "Server unreachable";
+    status.textContent = "server unreachable";
     status.className = "status down";
     console.error(error);
   }
@@ -200,56 +203,53 @@ async function loadInfo() {
 
 function renderExamples(examples) {
   const box = $("#examples");
-  const grid = $(".example-grid", box);
-  grid.replaceChildren();
+  const list = $(".example-list", box);
+  list.replaceChildren();
   if (!examples?.length) { box.hidden = true; return; }
   for (const question of examples) {
+    const item = document.createElement("li");
     const button = document.createElement("button");
     button.type = "button";
     button.className = "example";
-    button.innerHTML = `<span>${escapeHtml(question)}</span>${ARROW}`;
+    button.innerHTML = `<span>${escapeHtml(question)}</span>`;
     button.addEventListener("click", () => {
       $("#question").value = question;
       ask();
     });
-    grid.append(button);
+    item.append(button);
+    list.append(item);
   }
   box.hidden = false;
 }
-
-// ---- asking ----------------------------------------------------------------------------------
 
 function newTurn(question) {
   const turn = $("#turn-template").content.firstElementChild.cloneNode(true);
   turn.dataset.question = question;
   turn.classList.add("busy");
   $(".turn-question", turn).textContent = question;
-  setStep(turn, "search", "active");
-  const text = $(".answer-text", turn);
-  text.innerHTML = '<div class="skeleton" aria-label="Loading"><span></span><span></span><span></span></div>';
+  const passages = state.info ? formatNumber(state.info.index.chunks) : "the";
+  setStatus(turn, `Searching ${passages} passages…`);
+  $(".answer-text", turn).innerHTML =
+    '<div class="placeholder" aria-hidden="true"><span></span><span></span><span></span></div>';
   $("#turns").prepend(turn);
   document.body.classList.add("has-turns");
   return turn;
 }
 
-function setStep(turn, name, status, detail = "") {
-  const step = $(`.step[data-step="${name}"]`, turn);
-  step.className = `step ${status}`;
-  const label = name === "search" ? "Searching the passages" : "Writing the answer";
-  const doneLabel = name === "search" ? "Found the passages" : "Answer written";
-  step.textContent = status === "done" ? `${doneLabel}${detail ? ` · ${detail}` : ""}` : label;
+function setStatus(turn, text) {
+  $(".turn-status", turn).textContent = text;
 }
 
-function renderSources(turn, sources, cited = null) {
+function renderSources(turn, sources) {
   turn.sources = sources;
   const pattern = termPattern(turn.dataset.question);
   const list = $(".source-list", turn);
   list.replaceChildren();
-  for (const source of sources) {
+  sources.forEach((source, i) => {
     const item = document.createElement("li");
     item.className = "source";
     item.dataset.n = source.number;
-    if (cited) item.classList.add(cited.has(source.number) ? "cited" : "uncited");
+    item.style.setProperty("--i", i);
 
     const number = document.createElement("span");
     number.className = "source-number";
@@ -271,30 +271,42 @@ function renderSources(turn, sources, cited = null) {
 
     const toggle = document.createElement("button");
     toggle.type = "button";
-    toggle.className = "source-toggle";
-    toggle.textContent = "Show full passage";
+    toggle.className = "link-button source-toggle";
+    toggle.textContent = "more";
     toggle.addEventListener("click", () => {
-      const open = item.classList.toggle("open");
-      toggle.textContent = open ? "Show less" : "Show full passage";
+      toggle.textContent = item.classList.toggle("open") ? "less" : "more";
     });
 
     item.append(number, title, meta, text, toggle);
     list.append(item);
-  }
+  });
 
+  $(".sources", turn).hidden = sources.length === 0;
+  $(".source-count", turn).textContent = sources.length ? `(${sources.length})` : "";
+  // Let them slide in once, then stop: a later class change must not replay it.
+  list.classList.add("fresh");
+  setTimeout(() => list.classList.remove("fresh"), 900);
+}
+
+// Once the answer is in, the passages it did not cite fold away behind a button.
+function markCited(turn, cited) {
   const section = $(".sources", turn);
-  section.hidden = sources.length === 0;
-  const citedCount = cited ? sources.filter((s) => cited.has(s.number)).length : 0;
-  const hiddenCount = sources.length - citedCount;
-  $(".source-count", turn).textContent = cited && citedCount
-    ? `· ${citedCount} cited of ${sources.length}`
-    : `· ${sources.length}`;
-  // Once the answer is in, passages it did not cite fold away behind a button.
+  let citedCount = 0;
+  for (const item of section.querySelectorAll(".source")) {
+    const isCited = cited.has(Number(item.dataset.n));
+    item.classList.toggle("cited", isCited);
+    item.classList.toggle("uncited", !isCited);
+    if (isCited) citedCount += 1;
+  }
+  const total = turn.sources.length;
+  const rest = total - citedCount;
+  $(".source-count", turn).textContent = citedCount ? `(${citedCount} of ${total} cited)` : `(${total})`;
+
   const more = $(".more-sources", turn);
-  const fold = Boolean(cited && citedCount && hiddenCount);
+  const fold = citedCount > 0 && rest > 0;
   section.classList.toggle("collapsed", fold);
   more.hidden = !fold;
-  more.textContent = `Show ${hiddenCount} more passage${hiddenCount === 1 ? "" : "s"} (not cited)`;
+  more.textContent = `Show the other ${plural(rest, "passage")}`;
   more.onclick = () => { section.classList.remove("collapsed"); more.hidden = true; };
 }
 
@@ -310,29 +322,28 @@ function showWarnings(turn, warnings, kind = "warning") {
 
 function renderMeta(turn, data) {
   const parts = [];
-  if (data.method === "llm") parts.push(`<span class="badge"><code>${escapeHtml(data.model)}</code></span>`);
-  else if (data.method === "extractive") parts.push('<span class="badge">Extracted from the passages</span>');
-  else parts.push('<span class="badge">No results</span>');
+  if (data.method === "llm") parts.push(`Written by <code>${escapeHtml(data.model)}</code>`);
+  else if (data.method === "extractive") parts.push("Extracted from the passages");
+  else parts.push("Nothing in the collection matched");
 
   const total = data.sources.length;
   if (total) {
-    parts.push(
-      data.citations.length
-        ? `<span class="badge ok">Cites ${data.citations.length} of ${total} passages</span>`
-        : '<span class="badge warn">Cites no passage</span>',
-    );
+    parts.push(data.citations.length
+      ? `cites ${data.citations.length} of ${plural(total, "passage")}`
+      : '<span class="warn">cites no passage</span>');
   }
+
+  const t = data.timings_ms;
   if (data.cached) {
-    parts.push('<span class="badge fast">Answered from cache</span>');
-  } else {
-    const t = data.timings_ms;
-    const timings = [];
-    if (t.retrieval != null) timings.push(`search ${formatMs(t.retrieval)}`);
-    if (t.first_token != null) timings.push(`first words ${formatMs(t.first_token)}`);
-    if (t.total != null) timings.push(`total ${formatMs(t.total)}`);
-    if (timings.length) parts.push(`<span>${escapeHtml(timings.join(" · "))}</span>`);
+    parts.push("from the cache");
+  } else if (t.total != null) {
+    const detail = [
+      t.retrieval != null && `search ${formatMs(t.retrieval)}`,
+      t.first_token != null && `first words after ${formatMs(t.first_token)}`,
+    ].filter(Boolean).join(", ");
+    parts.push(`<span title="${escapeHtml(detail)}">${formatMs(t.total)}</span>`);
   }
-  $(".answer-meta", turn).innerHTML = parts.join("");
+  $(".answer-meta", turn).innerHTML = parts.join(" · ");
 }
 
 function setBusy(busy) {
@@ -346,7 +357,7 @@ async function ask() {
   const question = $("#question").value.trim();
   if (!question) { $("#question").focus(); return; }
 
-  // Keep the question in the address bar, so an answer can be shared or reloaded.
+  // The question goes in the address bar so the page can be reloaded or shared.
   history.replaceState(null, "", `?q=${encodeURIComponent(question)}`);
   const turn = newTurn(question);
   const textBox = $(".answer-text", turn);
@@ -375,28 +386,32 @@ async function ask() {
       if (type === "sources") {
         sourceCount = data.sources.length;
         renderSources(turn, data.sources);
-        setStep(turn, "search", "done", `${sourceCount} in ${formatMs(performance.now() - started)}`);
-        if (sourceCount && data.method !== "none") {
-          setStep(turn, "write", "active");
-          // Free hosted models can be slow to start: show how long the wait has been.
-          const writeStart = performance.now();
-          waitTimer = setInterval(() => {
-            const seconds = Math.round((performance.now() - writeStart) / 1000);
-            if (seconds >= 3) $('.step[data-step="write"]', turn).textContent = `Writing the answer · ${seconds} s`;
-          }, 1000);
+        const found = `Found ${plural(sourceCount, "passage")} in ${formatMs(performance.now() - started)}.`;
+        if (!sourceCount || data.method === "none") {
+          setStatus(turn, found);
+          return;
         }
+        setStatus(turn, `${found} Writing the answer…`);
+        // The free model can take a while to start, so say how long it has been.
+        const writeStart = performance.now();
+        waitTimer = setInterval(() => {
+          const seconds = Math.round((performance.now() - writeStart) / 1000);
+          if (seconds >= 3) setStatus(turn, `${found} Writing the answer… ${seconds} s`);
+        }, 1000);
       } else if (type === "token") {
         clearInterval(waitTimer);
-        if (!text) textBox.classList.add("pending");
+        if (!text) textBox.classList.add("pending", "arrived");
         text += data.text;
         if (!frame) frame = requestAnimationFrame(paint);
       } else if (type === "done") {
         if (frame) cancelAnimationFrame(frame);
+        if (!text) textBox.classList.add("arrived");
         text = data.answer;
         paint();
         turn.answer = data;
-        $(".progress", turn).hidden = true;
-        renderSources(turn, data.sources, new Set(data.citations));
+        setStatus(turn, "");
+        if (!turn.sources) renderSources(turn, data.sources);
+        markCited(turn, new Set(data.citations));
         showWarnings(turn, data.warnings);
         renderMeta(turn, data);
         $(".feedback", turn).hidden = data.method === "none";
@@ -405,12 +420,9 @@ async function ask() {
       }
     });
   } catch (error) {
-    $(".progress", turn).hidden = true;
-    if (error.name === "AbortError") {
-      showWarnings(turn, ["Stopped."], "notice");
-    } else {
-      showWarnings(turn, [error.message || "Something went wrong."], "error");
-    }
+    setStatus(turn, "");
+    if (error.name === "AbortError") showWarnings(turn, ["Stopped."], "notice");
+    else showWarnings(turn, [error.message || "Something went wrong."], "error");
     if (!text) textBox.replaceChildren();
   } finally {
     clearInterval(waitTimer);
@@ -420,8 +432,6 @@ async function ask() {
     setBusy(false);
   }
 }
-
-// ---- answer actions --------------------------------------------------------------------------
 
 function answerAsText(turn) {
   const data = turn.answer;
@@ -449,23 +459,40 @@ async function sendFeedback(turn, vote) {
       }),
     });
     if (!response.ok) throw new Error(await errorMessage(response));
-    box.innerHTML = '<span class="feedback-label">Thanks for the feedback.</span>';
+    box.textContent = "Thanks, noted.";
   } catch (error) {
     box.querySelectorAll("button").forEach((b) => { b.disabled = false; });
-    toast(error.message || "Could not send the feedback.");
+    toast(error.message || "Could not send that.");
   }
+}
+
+function openSource(turn, n) {
+  const source = turn.querySelector(`.source[data-n="${n}"]`);
+  if (!source) return;
+  $(".sources", turn).classList.remove("collapsed");
+  $(".more-sources", turn).hidden = true;
+  source.classList.add("open");
+  source.querySelector(".source-toggle").textContent = "less";
+  source.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  // Restart the highlighter sweep if the same passage is opened twice in a row.
+  source.classList.remove("flash");
+  void source.offsetWidth;
+  source.classList.add("flash");
 }
 
 document.addEventListener("click", async (event) => {
   const turn = event.target.closest(".turn");
   if (!turn) return;
 
-  const action = event.target.closest("[data-action]")?.dataset.action;
+  const actionButton = event.target.closest("[data-action]");
+  const action = actionButton?.dataset.action;
   if (action === "copy" && turn.answer) {
-    toast((await copyText(answerAsText(turn))) ? "Answer copied." : "Could not copy the answer.");
+    if (await copyText(answerAsText(turn))) confirmOn(actionButton, "Copied");
+    else toast("Could not copy the answer.");
   } else if (action === "share") {
     const url = `${location.origin}/?q=${encodeURIComponent(turn.dataset.question)}`;
-    toast((await copyText(url)) ? "Link copied." : "Could not copy the link.");
+    if (await copyText(url)) confirmOn(actionButton, "Link copied");
+    else toast("Could not copy the link.");
   } else if (action === "retry" && !state.controller) {
     $("#question").value = turn.dataset.question;
     ask();
@@ -474,22 +501,13 @@ document.addEventListener("click", async (event) => {
   const vote = event.target.closest("[data-vote]")?.dataset.vote;
   if (vote) sendFeedback(turn, vote);
 
-  // A citation scrolls to its source and opens it.
-  const cite = event.target.closest("button.cite");
+  const cite = event.target.closest(".cite");
   if (cite) {
+    event.preventDefault();
     hidePreview();
-    const source = turn.querySelector(`.source[data-n="${cite.dataset.n}"]`);
-    if (!source) return;
-    $(".sources", turn).classList.remove("collapsed");
-    $(".more-sources", turn).hidden = true;
-    source.classList.add("open", "flash");
-    source.querySelector(".source-toggle").textContent = "Show less";
-    source.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    setTimeout(() => source.classList.remove("flash"), 1400);
+    openSource(turn, cite.dataset.n);
   }
 });
-
-// ---- citation preview ------------------------------------------------------------------------
 
 function showPreview(cite) {
   const turn = cite.closest(".turn");
@@ -499,15 +517,15 @@ function showPreview(cite) {
   const pop = $("#cite-pop");
   const snippet = source.text.length > 280 ? `${source.text.slice(0, 280).trimEnd()}…` : source.text;
   pop.innerHTML =
-    `<strong>[${source.number}] ${escapeHtml(source.title || source.doc_id)}</strong>` +
+    `<strong>${source.number}. ${escapeHtml(source.title || source.doc_id)}</strong>` +
     `<span class="pop-meta">${escapeHtml(source.source || source.doc_id)}</span>` +
     `<span class="pop-text">${highlight(snippet, termPattern(turn.dataset.question))}</span>`;
   pop.hidden = false;
   const rect = cite.getBoundingClientRect();
   const width = pop.offsetWidth;
   const left = Math.min(Math.max(8, rect.left + rect.width / 2 - width / 2), innerWidth - width - 8);
-  const below = rect.bottom + 8 + pop.offsetHeight < innerHeight;
-  const top = below ? rect.bottom + 8 : rect.top - pop.offsetHeight - 8;
+  const below = rect.bottom + 10 + pop.offsetHeight < innerHeight;
+  const top = below ? rect.bottom + 10 : rect.top - pop.offsetHeight - 10;
   pop.style.left = `${left + scrollX}px`;
   pop.style.top = `${top + scrollY}px`;
 }
@@ -518,21 +536,19 @@ function hidePreview() {
 }
 
 document.addEventListener("mouseover", (event) => {
-  const cite = event.target.closest?.("button.cite");
+  const cite = event.target.closest?.(".cite");
   if (cite) showPreview(cite);
 });
 document.addEventListener("mouseout", (event) => {
-  if (event.target.closest?.("button.cite")) hidePreview();
+  if (event.target.closest?.(".cite")) hidePreview();
 });
 document.addEventListener("focusin", (event) => {
-  if (event.target.matches?.("button.cite")) showPreview(event.target);
+  if (event.target.matches?.(".cite")) showPreview(event.target);
 });
 document.addEventListener("focusout", (event) => {
-  if (event.target.matches?.("button.cite")) hidePreview();
+  if (event.target.matches?.(".cite")) hidePreview();
 });
 addEventListener("scroll", hidePreview, { passive: true });
-
-// ---- document management ----------------------------------------------------------------------
 
 function authHeaders() {
   const token = $("#token").value.trim();
@@ -557,11 +573,11 @@ async function loadDocuments(reset = true) {
       const title = document.createElement("strong");
       title.textContent = doc.title || doc.doc_id;
       const meta = document.createElement("span");
-      meta.textContent = `${doc.doc_id} · ${doc.chunks} passage${doc.chunks === 1 ? "" : "s"}`;
+      meta.textContent = `${doc.doc_id} · ${plural(doc.chunks, "passage")}`;
       name.append(title, meta);
       const remove = document.createElement("button");
       remove.type = "button";
-      remove.className = "ghost";
+      remove.className = "link-button";
       remove.textContent = "Delete";
       remove.addEventListener("click", () => deleteDocument(doc.doc_id, item));
       item.append(name, remove);
@@ -597,12 +613,12 @@ async function uploadFiles(event) {
   button.disabled = true;
   result.hidden = false;
   result.className = "notice";
-  result.textContent = `Indexing ${files.length} file${files.length === 1 ? "" : "s"}…`;
+  result.textContent = `Indexing ${plural(files.length, "file")}…`;
   try {
     const response = await fetch("/api/documents", { method: "POST", headers: authHeaders(), body: form });
     if (!response.ok) throw new Error(await errorMessage(response));
     const body = await response.json();
-    const added = body.added.map((d) => `${d.title || d.doc_id} (${d.chunks} passages)`).join(", ");
+    const added = body.added.map((d) => `${d.title || d.doc_id} (${plural(d.chunks, "passage")})`).join(", ");
     result.textContent = `Indexed: ${added}.` + (body.errors.length ? ` Skipped: ${body.errors.join("; ")}` : "");
     $("#files").value = "";
     loadDocuments();
@@ -614,8 +630,6 @@ async function uploadFiles(event) {
     button.disabled = false;
   }
 }
-
-// ---- wiring ----------------------------------------------------------------------------------
 
 function growQuestionBox() {
   const box = $("#question");
@@ -634,7 +648,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   question.addEventListener("input", growQuestionBox);
 
-  // "/" jumps to the question box from anywhere on the page.
+  // "/" jumps to the question box, as on most sites with a search field.
   document.addEventListener("keydown", (event) => {
     if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey) return;
     if (event.target.closest("input, textarea, select, [contenteditable]")) return;

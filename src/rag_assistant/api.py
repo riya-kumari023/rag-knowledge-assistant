@@ -211,8 +211,6 @@ def create_app(settings: Settings | None = None, kb: KnowledgeBase | None = None
         if rerank and not settings.allow_rerank:
             raise HTTPException(400, detail="Reranking is turned off on this server.")
 
-    # ---- middleware ------------------------------------------------------------------------
-
     csp = (
         "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
         f"connect-src 'self'; frame-ancestors {settings.frame_ancestors}; base-uri 'none'; "
@@ -282,8 +280,6 @@ def create_app(settings: Settings | None = None, kb: KnowledgeBase | None = None
             status_code=500,
         )
 
-    # ---- pages and health ------------------------------------------------------------------
-
     index_html = (
         (WEB_DIR / "index.html").read_text(encoding="utf-8").replace("{{version}}", __version__)
     )
@@ -330,8 +326,6 @@ def create_app(settings: Settings | None = None, kb: KnowledgeBase | None = None
                 "requests_per_minute": settings.rate_limit_per_minute,
             },
         }
-
-    # ---- questions -------------------------------------------------------------------------
 
     @app.post(
         "/api/search",
@@ -411,8 +405,6 @@ def create_app(settings: Settings | None = None, kb: KnowledgeBase | None = None
             },
         )
         return Response(status_code=204)
-
-    # ---- documents ---------------------------------------------------------------------------
 
     @app.get("/api/documents", tags=["documents"], summary="List indexed documents")
     def list_documents(

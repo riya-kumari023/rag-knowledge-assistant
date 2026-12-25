@@ -101,8 +101,6 @@ class KnowledgeBase:
             self.llm.name if self.llm else "extraction (no LLM configured)",
         )
 
-    # ---- reading -------------------------------------------------------------------------
-
     @staticmethod
     def _summarise(chunks: Sequence) -> dict[str, dict[str, Any]]:
         documents: dict[str, dict[str, Any]] = {}
@@ -199,8 +197,6 @@ class KnowledgeBase:
                 d for d in docs if needle in d["title"].lower() or needle in d["doc_id"].lower()
             ]
         return len(docs), [dict(d) for d in docs[offset : offset + limit]]
-
-    # ---- changing ------------------------------------------------------------------------
 
     def parse_upload(self, filename: str, data: bytes) -> Document:
         """Turn an uploaded file into a Document with id uploads/<name>."""
